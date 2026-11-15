@@ -74,6 +74,9 @@ void vr_set_core_defaults(void)
     ConfigSetDefaultFloat(l_VRConfig, "ScreenHeight", 1.5f, "Height of the virtual screen, in metres");
     ConfigSetDefaultFloat(l_VRConfig, "RenderScale", 1.0f, "Multiplier on the headset's recommended per-eye resolution");
     ConfigSetDefaultBool(l_VRConfig, "RecenterOnStart", 1, "Make the head pose at session start the home position and forward direction");
+    ConfigSetDefaultBool(l_VRConfig, "ScreenStereo", 1, "Show the game in 3D on the virtual screen (each eye rendered separately)");
+    ConfigSetDefaultFloat(l_VRConfig, "ScreenDepth", 0.6f, "Depth on the virtual screen: parallax at infinity as a fraction of the eye distance (0 = flat, below 1)");
+    ConfigSetDefaultFloat(l_VRConfig, "ScreenConvergence", 0.0f, "Depth that appears on the virtual screen plane, in game units; 0 = automatic");
     ConfigSetDefaultInt(l_VRConfig, "FlatMode", 0, "0 = immersive 3D when the frame allows it, 1 = always on the virtual screen, 2 = never fall back to the screen");
     ConfigSetDefaultInt(l_VRConfig, "MirrorEye", 1, "Desktop window mirror: -1 = none, 0 = left eye, 1 = right eye");
 
