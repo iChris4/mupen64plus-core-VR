@@ -483,6 +483,23 @@ ifneq ($(OS), OSX)
   endif
 endif
 
+# OpenXR virtual reality support (src/vr). The OpenXR loader is opened at run
+# time, so only its headers are needed here.
+VR ?= 0
+ifeq ($(VR), 1)
+  CFLAGS += -DM64P_VR
+  ifeq ($(origin OPENXR_CFLAGS), undefined)
+    ifeq ($(shell $(PKG_CONFIG) --modversion openxr 2>/dev/null),)
+      $(error No OpenXR development headers found! Install the OpenXR SDK or set OPENXR_CFLAGS)
+    endif
+    OPENXR_CFLAGS += $(shell $(PKG_CONFIG) --cflags openxr)
+  endif
+  CFLAGS += $(OPENXR_CFLAGS)
+  ifeq ($(OS), MINGW)
+    LDLIBS += -lopengl32
+  endif
+endif
+
 # set base program pointers and flags
 CC       = $(CROSS_COMPILE)gcc
 CXX      = $(CROSS_COMPILE)g++
@@ -679,6 +696,17 @@ CFLAGS += -DM64P_NETPLAY
 SOURCE += $(SRCDIR)/main/netplay.c
 endif
 
+# virtual reality
+ifeq ($(VR), 1)
+SOURCE += \
+    $(SRCDIR)/vr/vr_config.c \
+    $(SRCDIR)/vr/vr_gl.c \
+    $(SRCDIR)/vr/vr_session.c \
+    $(SRCDIR)/vr/vr_views.c
+else
+SOURCE += $(SRCDIR)/vr/vr_stub.c
+endif
+
 # source files for optional features
 ifeq ($(DBG_COUNT), 1)
   CFLAGS += -DCOUNT_INSTR
@@ -848,6 +876,7 @@ targets:
 	@echo "    ACCURATE_FPU=1 == Enables accurate FPU behavior (i.e correct cause bits)"
 	@echo "    OPENCV=1       == Enable OpenCV support"
 	@echo "    VULKAN=0       == Disable vulkan support for the default video extension implementation"
+	@echo "    VR=1           == Enable OpenXR virtual reality support (needs the OpenXR SDK headers)"
 	@echo "    POSTFIX=name   == String added to the name of the the build (default: '')"
 	@echo "  Install Options:"
 	@echo "    PREFIX=path    == install/uninstall prefix (default: /usr/local)"
