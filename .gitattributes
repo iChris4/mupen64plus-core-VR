@@ -37,6 +37,9 @@ RELEASE text
 *.ver text
 *.yml text
 
+# scripts run from MSYS2 bash must keep LF endings, even with core.autocrlf
+tools/vr/*.sh text eol=lf
+
 # windows specific text files
 #*.cmd text eol=crlf
 #*.sln text eol=crlf
