@@ -4,3 +4,7 @@
 /.vscode
 /projects/unix/*.dll
 /src/asm_defines/*.h
+
+# VR port: nested clones (RMG, GLideN64 work tree) and local reference material
+/ext/
+/doc/mupen64plus-ae-quest-master/
