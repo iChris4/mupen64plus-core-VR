@@ -1,0 +1,167 @@
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
+ *   Mupen64plus-core - vr/vr_internal.h                                   *
+ *   Mupen64Plus homepage: https://mupen64plus.org/                        *
+ *   Copyright (C) 2026 iChris4                                            *
+ *                                                                         *
+ *   This program is free software; you can redistribute it and/or modify  *
+ *   it under the terms of the GNU General Public License as published by  *
+ *   the Free Software Foundation; either version 2 of the License, or     *
+ *   (at your option) any later version.                                   *
+ *                                                                         *
+ *   This program is distributed in the hope that it will be useful,       *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+ *   GNU General Public License for more details.                          *
+ *                                                                         *
+ *   You should have received a copy of the GNU General Public License     *
+ *   along with this program; if not, write to the                         *
+ *   Free Software Foundation, Inc.,                                       *
+ *   51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.          *
+ * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+
+/* State shared by the files of the OpenXR host. Everything here runs on the
+ * emulation thread, which is also the thread that owns the plugin's context;
+ * only recenter_requested is written from other threads. */
+
+#if !defined(M64P_VR_INTERNAL_H)
+#define M64P_VR_INTERNAL_H
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <unknwn.h>
+#define XR_USE_PLATFORM_WIN32
+#define XR_USE_GRAPHICS_API_OPENGL
+#endif
+
+/* The loader is opened at run time, so a missing loader never stops the core from loading. */
+#define XR_NO_PROTOTYPES
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform.h>
+
+#include <stdint.h>
+
+#include "api/m64p_types.h"
+#include "api/m64p_vr.h"
+
+/* OpenXR functions resolved through xrGetInstanceProcAddr. */
+struct vr_xr_functions {
+    PFN_xrGetInstanceProcAddr GetInstanceProcAddr;
+    PFN_xrEnumerateInstanceExtensionProperties EnumerateInstanceExtensionProperties;
+    PFN_xrCreateInstance CreateInstance;
+    PFN_xrDestroyInstance DestroyInstance;
+    PFN_xrGetInstanceProperties GetInstanceProperties;
+    PFN_xrResultToString ResultToString;
+    PFN_xrGetSystem GetSystem;
+    PFN_xrGetSystemProperties GetSystemProperties;
+    PFN_xrEnumerateViewConfigurationViews EnumerateViewConfigurationViews;
+    PFN_xrCreateSession CreateSession;
+    PFN_xrDestroySession DestroySession;
+    PFN_xrBeginSession BeginSession;
+    PFN_xrEndSession EndSession;
+    PFN_xrRequestExitSession RequestExitSession;
+    PFN_xrPollEvent PollEvent;
+    PFN_xrCreateReferenceSpace CreateReferenceSpace;
+    PFN_xrDestroySpace DestroySpace;
+    PFN_xrEnumerateSwapchainFormats EnumerateSwapchainFormats;
+    PFN_xrCreateSwapchain CreateSwapchain;
+    PFN_xrDestroySwapchain DestroySwapchain;
+    PFN_xrEnumerateSwapchainImages EnumerateSwapchainImages;
+    PFN_xrAcquireSwapchainImage AcquireSwapchainImage;
+    PFN_xrWaitSwapchainImage WaitSwapchainImage;
+    PFN_xrReleaseSwapchainImage ReleaseSwapchainImage;
+    PFN_xrWaitFrame WaitFrame;
+    PFN_xrBeginFrame BeginFrame;
+    PFN_xrEndFrame EndFrame;
+    PFN_xrLocateViews LocateViews;
+#if defined(XR_USE_GRAPHICS_API_OPENGL)
+    PFN_xrGetOpenGLGraphicsRequirementsKHR GetOpenGLGraphicsRequirementsKHR;
+#endif
+};
+
+enum vr_tracking_mode {
+    VR_TRACKING_6DOF = 0,   /* head rotation and position */
+    VR_TRACKING_3DOF = 1,   /* head rotation only; the head stays at home */
+    VR_TRACKING_NONE = 2    /* the picture follows the head */
+};
+
+struct vr_config {
+    int enabled;
+    int tracking_mode;
+    float units_per_meter;
+    float camera_height;
+    float camera_forward;
+    float screen_distance;
+    float screen_height;
+    float render_scale;
+    int recenter_on_start;
+};
+
+#define VR_MAX_SWAPCHAIN_IMAGES 8
+
+struct vr_state {
+    /* loader and instance, kept from the first VR_Init until CoreShutdown */
+    void *loader;
+    XrInstance instance;
+    XrSystemId system;
+
+    /* session, one per VR_Init / VR_Shutdown */
+    XrSession session;
+    XrSpace local_space;
+    XrSessionState session_state;
+    int session_running;        /* between xrBeginSession and xrEndSession */
+    int lost;
+
+    /* one color swapchain per eye */
+    XrSwapchain swapchain[2];
+    uint32_t sc_width, sc_height;
+    int64_t sc_format;
+    int sc_srgb;
+    uint32_t image_count[2];
+    uint32_t image_name[2][VR_MAX_SWAPCHAIN_IMAGES];
+    uint32_t acquired_index[2];
+    int acquired[2];
+    int released_once[2];       /* an image holds content, so the swapchain may be referenced */
+
+    /* frame loop */
+    int frame_begun;            /* xrBeginFrame called, xrEndFrame pending */
+    XrFrameState frame_state;
+    int64_t last_wait_host_ns;
+    m64p_vr_frame frame;        /* views from the last xrLocateViews */
+    m64p_vr_submit last_submit; /* layers re-submitted on frames the plugin did not present */
+    int have_last_submit;
+    uint64_t frames_ended;
+    uint64_t frames_repeated;
+
+    /* home pose: head centre and yaw, in the LOCAL reference space */
+    int home_valid;
+    XrPosef home;
+    volatile int recenter_requested;
+
+    struct vr_config cfg;
+};
+
+extern struct vr_state g_vr;
+extern struct vr_xr_functions g_xr;
+
+/* vr_config.c */
+void vr_config_load(struct vr_config *cfg);
+
+/* vr_views.c */
+void vr_views_reset(void);
+void vr_views_update(const XrView views[2], XrViewStateFlags flags);
+XrPosef vr_screen_pose(void);
+
+/* vr_gl.c */
+int vr_gl_fill_binding(void *binding_storage, size_t storage_size, const void **binding_out);
+void vr_gl_get_version(int *major, int *minor);
+void vr_gl_flush(void);
+void vr_gl_disable_srgb_write(void);
+
+/* vr_session.c */
+int vr_xr_check(XrResult result, const char *what);
+int64_t vr_host_time_ns(void);
+
+#endif /* #define M64P_VR_INTERNAL_H */

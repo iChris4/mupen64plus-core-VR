@@ -49,6 +49,7 @@
 #include "m64p_types.h"
 #include "m64p_vidext.h"
 #include "vidext.h"
+#include "vr/vr.h"
 
 #ifndef USE_GLES
 static int l_ForceCompatibilityContext = 1;
@@ -238,6 +239,9 @@ EXPORT m64p_error CALL VidExt_InitWithRenderMode(m64p_render_mode RenderMode)
 
 EXPORT m64p_error CALL VidExt_Quit(void)
 {
+    /* the VR session uses the plugin's context: end it while that context still exists */
+    vr_on_video_quit();
+
     /* call video extension override if necessary */
     if (l_VideoExtensionActive)
     {
@@ -680,6 +684,10 @@ static const int mapSize = sizeof(GLAttrMap) / sizeof(GLAttrMapNode);
 EXPORT m64p_error CALL VidExt_GL_SetAttribute(m64p_GLattr Attr, int Value)
 {
     int i;
+
+    /* the headset paces frames in VR: a vsync on the desktop window would throttle it */
+    if (Attr == M64P_GL_SWAP_CONTROL && vr_is_enabled())
+        Value = 0;
 
     /* call video extension override if necessary */
     if (l_VideoExtensionActive)

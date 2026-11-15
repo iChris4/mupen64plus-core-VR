@@ -1,0 +1,1002 @@
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
+ *   Mupen64plus-core - vr/vr_session.c                                    *
+ *   Mupen64Plus homepage: https://mupen64plus.org/                        *
+ *   Copyright (C) 2026 iChris4                                            *
+ *                                                                         *
+ *   This program is free software; you can redistribute it and/or modify  *
+ *   it under the terms of the GNU General Public License as published by  *
+ *   the Free Software Foundation; either version 2 of the License, or     *
+ *   (at your option) any later version.                                   *
+ *                                                                         *
+ *   This program is distributed in the hope that it will be useful,       *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+ *   GNU General Public License for more details.                          *
+ *                                                                         *
+ *   You should have received a copy of the GNU General Public License     *
+ *   along with this program; if not, write to the                         *
+ *   Free Software Foundation, Inc.,                                       *
+ *   51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.          *
+ * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+
+/* The OpenXR host: loader, instance, session, swapchains, frame loop and the
+ * VR_* functions exported to video plugins.
+ *
+ * Frame alternation. The plugin presents at most once per vertical interrupt
+ * (VI). The core owns xrWaitFrame/xrBeginFrame, because gfx.updateScreen() is
+ * not called on every VI:
+ *
+ *   gfx.updateScreen -> plugin: acquire, draw, release, VR_Submit -> xrEndFrame
+ *   new_vi -> speed limiter -> vr_frame_tick:
+ *       end a frame the plugin did not submit (with the last layers again),
+ *       poll events, xrWaitFrame, xrBeginFrame, xrLocateViews
+ *
+ * A frame is therefore always begun while the game renders, and the submitted
+ * pose is the one the plugin rendered with, never a fresher one. */
+
+#define M64P_CORE_PROTOTYPES 1
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#include <time.h>
+#endif
+
+#include "api/callbacks.h"
+#include "api/m64p_types.h"
+#include "api/m64p_vr.h"
+#include "main/version.h"
+
+#include "vr.h"
+#include "vr_internal.h"
+
+#define VR_GL_SRGB8_ALPHA8 0x8C43
+#define VR_GL_RGBA8        0x8058
+#define VR_GL_RGB10_A2     0x8059
+
+struct vr_state g_vr;
+struct vr_xr_functions g_xr;
+
+static unsigned int l_EndFrameErrors = 0;
+
+/* ---------------------------------------------------------------- helpers */
+
+int vr_xr_check(XrResult result, const char *what)
+{
+    char text[XR_MAX_RESULT_STRING_SIZE];
+
+    if (XR_SUCCEEDED(result))
+        return 1;
+
+    text[0] = '\0';
+    if (g_vr.instance == XR_NULL_HANDLE || g_xr.ResultToString == NULL
+        || XR_FAILED(g_xr.ResultToString(g_vr.instance, result, text)))
+        snprintf(text, sizeof(text), "XrResult %d", (int) result);
+
+    DebugMessage(M64MSG_ERROR, "VR: %s failed: %s", what, text);
+    return 0;
+}
+
+int64_t vr_host_time_ns(void)
+{
+#if defined(_WIN32)
+    static LARGE_INTEGER frequency;
+    LARGE_INTEGER now;
+    if (frequency.QuadPart == 0)
+        QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&now);
+    return (int64_t) ((double) now.QuadPart * 1e9 / (double) frequency.QuadPart);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec * 1000000000LL + ts.tv_nsec;
+#endif
+}
+
+static void vr_sleep_ms(unsigned int ms)
+{
+#if defined(_WIN32)
+    Sleep(ms);
+#else
+    struct timespec ts = { ms / 1000, (long) (ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+#endif
+}
+
+static const char *vr_state_name(XrSessionState state)
+{
+    switch (state) {
+    case XR_SESSION_STATE_IDLE: return "IDLE";
+    case XR_SESSION_STATE_READY: return "READY";
+    case XR_SESSION_STATE_SYNCHRONIZED: return "SYNCHRONIZED";
+    case XR_SESSION_STATE_VISIBLE: return "VISIBLE";
+    case XR_SESSION_STATE_FOCUSED: return "FOCUSED";
+    case XR_SESSION_STATE_STOPPING: return "STOPPING";
+    case XR_SESSION_STATE_LOSS_PENDING: return "LOSS_PENDING";
+    case XR_SESSION_STATE_EXITING: return "EXITING";
+    default: return "UNKNOWN";
+    }
+}
+
+/* ----------------------------------------------------------------- loader */
+
+static PFN_xrVoidFunction vr_get_proc(XrInstance instance, const char *name)
+{
+    PFN_xrVoidFunction function = NULL;
+    if (g_xr.GetInstanceProcAddr == NULL || XR_FAILED(g_xr.GetInstanceProcAddr(instance, name, &function)))
+        return NULL;
+    return function;
+}
+
+#define VR_LOAD(instance, name) (g_xr.name = (PFN_xr##name) vr_get_proc((instance), "xr" #name))
+
+static void vr_unload_loader(void)
+{
+    if (g_vr.loader != NULL) {
+#if defined(_WIN32)
+        FreeLibrary((HMODULE) g_vr.loader);
+#else
+        dlclose(g_vr.loader);
+#endif
+    }
+    g_vr.loader = NULL;
+    memset(&g_xr, 0, sizeof(g_xr));
+}
+
+static int vr_load_loader(void)
+{
+#if defined(_WIN32)
+    static const char *names[] = { "openxr_loader.dll", "libopenxr_loader.dll" };
+#else
+    static const char *names[] = { "libopenxr_loader.so.1", "libopenxr_loader.so" };
+#endif
+    size_t i;
+
+    if (g_vr.loader != NULL)
+        return 1;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]) && g_vr.loader == NULL; ++i) {
+#if defined(_WIN32)
+        g_vr.loader = (void *) LoadLibraryA(names[i]);
+#else
+        g_vr.loader = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+#endif
+    }
+    if (g_vr.loader == NULL) {
+        DebugMessage(M64MSG_WARNING, "VR: OpenXR loader (%s) not found next to the executable", names[0]);
+        return 0;
+    }
+
+#if defined(_WIN32)
+    g_xr.GetInstanceProcAddr = (PFN_xrGetInstanceProcAddr) (void (*)(void))
+        GetProcAddress((HMODULE) g_vr.loader, "xrGetInstanceProcAddr");
+#else
+    g_xr.GetInstanceProcAddr = (PFN_xrGetInstanceProcAddr) dlsym(g_vr.loader, "xrGetInstanceProcAddr");
+#endif
+    if (g_xr.GetInstanceProcAddr == NULL
+        || !VR_LOAD(XR_NULL_HANDLE, EnumerateInstanceExtensionProperties)
+        || !VR_LOAD(XR_NULL_HANDLE, CreateInstance)) {
+        DebugMessage(M64MSG_ERROR, "VR: the OpenXR loader is unusable");
+        vr_unload_loader();
+        return 0;
+    }
+    return 1;
+}
+
+/* --------------------------------------------------------------- instance */
+
+static int vr_load_instance_functions(XrInstance instance)
+{
+    return VR_LOAD(instance, DestroyInstance)
+        && VR_LOAD(instance, GetInstanceProperties)
+        && VR_LOAD(instance, ResultToString)
+        && VR_LOAD(instance, GetSystem)
+        && VR_LOAD(instance, GetSystemProperties)
+        && VR_LOAD(instance, EnumerateViewConfigurationViews)
+        && VR_LOAD(instance, CreateSession)
+        && VR_LOAD(instance, DestroySession)
+        && VR_LOAD(instance, BeginSession)
+        && VR_LOAD(instance, EndSession)
+        && VR_LOAD(instance, RequestExitSession)
+        && VR_LOAD(instance, PollEvent)
+        && VR_LOAD(instance, CreateReferenceSpace)
+        && VR_LOAD(instance, DestroySpace)
+        && VR_LOAD(instance, EnumerateSwapchainFormats)
+        && VR_LOAD(instance, CreateSwapchain)
+        && VR_LOAD(instance, DestroySwapchain)
+        && VR_LOAD(instance, EnumerateSwapchainImages)
+        && VR_LOAD(instance, AcquireSwapchainImage)
+        && VR_LOAD(instance, WaitSwapchainImage)
+        && VR_LOAD(instance, ReleaseSwapchainImage)
+        && VR_LOAD(instance, WaitFrame)
+        && VR_LOAD(instance, BeginFrame)
+        && VR_LOAD(instance, EndFrame)
+        && VR_LOAD(instance, LocateViews)
+#if defined(XR_USE_GRAPHICS_API_OPENGL)
+        && VR_LOAD(instance, GetOpenGLGraphicsRequirementsKHR)
+#endif
+        ;
+}
+
+static int vr_create_instance(void)
+{
+#if defined(XR_USE_GRAPHICS_API_OPENGL)
+    const char *required = XR_KHR_OPENGL_ENABLE_EXTENSION_NAME;
+#else
+    const char *required = NULL;
+#endif
+    const char *extensions[1];
+    uint32_t count = 0, i;
+    XrExtensionProperties *properties;
+    XrInstanceCreateInfo create_info;
+    XrInstanceProperties instance_properties;
+    int found = 0;
+    XrResult result;
+
+    if (g_vr.instance != XR_NULL_HANDLE)
+        return 1;
+    if (required == NULL) {
+        DebugMessage(M64MSG_WARNING, "VR: no OpenXR graphics binding on this platform yet");
+        return 0;
+    }
+    if (!vr_load_loader())
+        return 0;
+
+    result = g_xr.EnumerateInstanceExtensionProperties(NULL, 0, &count, NULL);
+    if (XR_FAILED(result) || count == 0) {
+        DebugMessage(M64MSG_WARNING, "VR: no OpenXR runtime is available (XrResult %d)", (int) result);
+        return 0;
+    }
+    properties = (XrExtensionProperties *) calloc(count, sizeof(XrExtensionProperties));
+    if (properties == NULL)
+        return 0;
+    for (i = 0; i < count; ++i)
+        properties[i].type = XR_TYPE_EXTENSION_PROPERTIES;
+    result = g_xr.EnumerateInstanceExtensionProperties(NULL, count, &count, properties);
+    for (i = 0; XR_SUCCEEDED(result) && i < count; ++i) {
+        if (strcmp(properties[i].extensionName, required) == 0)
+            found = 1;
+    }
+    free(properties);
+    if (!found) {
+        DebugMessage(M64MSG_WARNING, "VR: the active OpenXR runtime has no %s (SteamVR has it)", required);
+        return 0;
+    }
+    extensions[0] = required;
+
+    memset(&create_info, 0, sizeof(create_info));
+    create_info.type = XR_TYPE_INSTANCE_CREATE_INFO;
+    strncpy(create_info.applicationInfo.applicationName, "Mupen64Plus", XR_MAX_APPLICATION_NAME_SIZE - 1);
+    create_info.applicationInfo.applicationVersion = MUPEN_CORE_VERSION;
+    strncpy(create_info.applicationInfo.engineName, "mupen64plus-core", XR_MAX_ENGINE_NAME_SIZE - 1);
+    create_info.applicationInfo.engineVersion = MUPEN_CORE_VERSION;
+    create_info.applicationInfo.apiVersion = XR_CURRENT_API_VERSION;
+    create_info.enabledExtensionCount = 1;
+    create_info.enabledExtensionNames = extensions;
+
+    result = g_xr.CreateInstance(&create_info, &g_vr.instance);
+    if (result == XR_ERROR_API_VERSION_UNSUPPORTED) {
+        create_info.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+        result = g_xr.CreateInstance(&create_info, &g_vr.instance);
+    }
+    if (XR_FAILED(result)) {
+        DebugMessage(M64MSG_ERROR, "VR: xrCreateInstance failed: XrResult %d", (int) result);
+        g_vr.instance = XR_NULL_HANDLE;
+        return 0;
+    }
+
+    if (!vr_load_instance_functions(g_vr.instance)) {
+        DebugMessage(M64MSG_ERROR, "VR: the OpenXR runtime lacks required functions");
+        if (g_xr.DestroyInstance != NULL)
+            g_xr.DestroyInstance(g_vr.instance);
+        g_vr.instance = XR_NULL_HANDLE;
+        return 0;
+    }
+
+    memset(&instance_properties, 0, sizeof(instance_properties));
+    instance_properties.type = XR_TYPE_INSTANCE_PROPERTIES;
+    if (XR_SUCCEEDED(g_xr.GetInstanceProperties(g_vr.instance, &instance_properties))) {
+        DebugMessage(M64MSG_INFO, "VR: OpenXR runtime %s %u.%u.%u, API %u.%u",
+                     instance_properties.runtimeName,
+                     XR_VERSION_MAJOR(instance_properties.runtimeVersion),
+                     XR_VERSION_MINOR(instance_properties.runtimeVersion),
+                     XR_VERSION_PATCH(instance_properties.runtimeVersion),
+                     XR_VERSION_MAJOR(create_info.applicationInfo.apiVersion),
+                     XR_VERSION_MINOR(create_info.applicationInfo.apiVersion));
+    }
+    return 1;
+}
+
+static void vr_destroy_instance(void)
+{
+    if (g_vr.instance != XR_NULL_HANDLE && g_xr.DestroyInstance != NULL)
+        g_xr.DestroyInstance(g_vr.instance);
+    g_vr.instance = XR_NULL_HANDLE;
+    g_vr.system = XR_NULL_SYSTEM_ID;
+}
+
+static int vr_get_system(void)
+{
+    XrSystemGetInfo get_info;
+    XrSystemProperties properties;
+    XrResult result;
+
+    memset(&get_info, 0, sizeof(get_info));
+    get_info.type = XR_TYPE_SYSTEM_GET_INFO;
+    get_info.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+    result = g_xr.GetSystem(g_vr.instance, &get_info, &g_vr.system);
+    if (result == XR_ERROR_FORM_FACTOR_UNAVAILABLE) {
+        DebugMessage(M64MSG_WARNING, "VR: no headset is connected");
+        return 0;
+    }
+    if (!vr_xr_check(result, "xrGetSystem"))
+        return 0;
+
+    memset(&properties, 0, sizeof(properties));
+    properties.type = XR_TYPE_SYSTEM_PROPERTIES;
+    if (XR_SUCCEEDED(g_xr.GetSystemProperties(g_vr.instance, g_vr.system, &properties)))
+        DebugMessage(M64MSG_INFO, "VR: headset %s", properties.systemName);
+    return 1;
+}
+
+/* ---------------------------------------------------------------- session */
+
+static int vr_create_session(m64p_vr_gfx_api api, const void *binding)
+{
+    union { uint64_t align; unsigned char bytes[256]; } binding_storage;
+    XrSessionCreateInfo create_info;
+    XrReferenceSpaceCreateInfo space_info;
+    int major, minor;
+
+    if (api != M64VR_GFX_OPENGL) {
+        DebugMessage(M64MSG_WARNING, "VR: only OpenGL plugins are supported so far");
+        return 0;
+    }
+
+#if defined(XR_USE_GRAPHICS_API_OPENGL)
+    {
+        /* Mandatory before xrCreateSession. */
+        XrGraphicsRequirementsOpenGLKHR requirements;
+        memset(&requirements, 0, sizeof(requirements));
+        requirements.type = XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR;
+        if (!vr_xr_check(g_xr.GetOpenGLGraphicsRequirementsKHR(g_vr.instance, g_vr.system, &requirements),
+                         "xrGetOpenGLGraphicsRequirementsKHR"))
+            return 0;
+        vr_gl_get_version(&major, &minor);
+        DebugMessage(M64MSG_INFO, "VR: OpenGL %d.%d; the runtime supports %u.%u to %u.%u",
+                     major, minor,
+                     XR_VERSION_MAJOR(requirements.minApiVersionSupported), XR_VERSION_MINOR(requirements.minApiVersionSupported),
+                     XR_VERSION_MAJOR(requirements.maxApiVersionSupported), XR_VERSION_MINOR(requirements.maxApiVersionSupported));
+        if (XR_MAKE_VERSION(major, minor, 0) < requirements.minApiVersionSupported)
+            DebugMessage(M64MSG_WARNING, "VR: the OpenGL context is older than the runtime asks for; trying anyway");
+    }
+#endif
+
+    if (binding == NULL && !vr_gl_fill_binding(&binding_storage, sizeof(binding_storage), &binding)) {
+        DebugMessage(M64MSG_ERROR, "VR: VR_Init needs the plugin's OpenGL context to be current");
+        return 0;
+    }
+
+    memset(&create_info, 0, sizeof(create_info));
+    create_info.type = XR_TYPE_SESSION_CREATE_INFO;
+    create_info.next = binding;
+    create_info.systemId = g_vr.system;
+    if (!vr_xr_check(g_xr.CreateSession(g_vr.instance, &create_info, &g_vr.session), "xrCreateSession")) {
+        g_vr.session = XR_NULL_HANDLE;
+        return 0;
+    }
+
+    memset(&space_info, 0, sizeof(space_info));
+    space_info.type = XR_TYPE_REFERENCE_SPACE_CREATE_INFO;
+    space_info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    space_info.poseInReferenceSpace.orientation.w = 1.0f;
+    if (!vr_xr_check(g_xr.CreateReferenceSpace(g_vr.session, &space_info, &g_vr.local_space), "xrCreateReferenceSpace"))
+        return 0;
+
+    g_vr.session_state = XR_SESSION_STATE_IDLE;
+    return 1;
+}
+
+static int vr_create_swapchains(void)
+{
+    static const int64_t preferred[] = { VR_GL_SRGB8_ALPHA8, VR_GL_RGBA8, VR_GL_RGB10_A2 };
+    XrViewConfigurationView config_views[2];
+    int64_t formats[64];
+    uint32_t count = 0, i, eye, width, height, max_width, max_height;
+    size_t p;
+
+    memset(config_views, 0, sizeof(config_views));
+    config_views[0].type = config_views[1].type = XR_TYPE_VIEW_CONFIGURATION_VIEW;
+    if (!vr_xr_check(g_xr.EnumerateViewConfigurationViews(g_vr.instance, g_vr.system,
+            XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &count, config_views), "xrEnumerateViewConfigurationViews"))
+        return 0;
+    if (count != 2) {
+        DebugMessage(M64MSG_ERROR, "VR: the headset has %u views, 2 expected", count);
+        return 0;
+    }
+
+    width = config_views[0].recommendedImageRectWidth > config_views[1].recommendedImageRectWidth
+          ? config_views[0].recommendedImageRectWidth : config_views[1].recommendedImageRectWidth;
+    height = config_views[0].recommendedImageRectHeight > config_views[1].recommendedImageRectHeight
+           ? config_views[0].recommendedImageRectHeight : config_views[1].recommendedImageRectHeight;
+    max_width = config_views[0].maxImageRectWidth < config_views[1].maxImageRectWidth
+              ? config_views[0].maxImageRectWidth : config_views[1].maxImageRectWidth;
+    max_height = config_views[0].maxImageRectHeight < config_views[1].maxImageRectHeight
+               ? config_views[0].maxImageRectHeight : config_views[1].maxImageRectHeight;
+    width = (uint32_t) (width * g_vr.cfg.render_scale + 0.5f);
+    height = (uint32_t) (height * g_vr.cfg.render_scale + 0.5f);
+    if (max_width > 0 && width > max_width) width = max_width;
+    if (max_height > 0 && height > max_height) height = max_height;
+    if (width < 64) width = 64;
+    if (height < 64) height = 64;
+
+    if (!vr_xr_check(g_xr.EnumerateSwapchainFormats(g_vr.session, 64, &count, formats), "xrEnumerateSwapchainFormats"))
+        return 0;
+    g_vr.sc_format = 0;
+    for (p = 0; p < sizeof(preferred) / sizeof(preferred[0]) && g_vr.sc_format == 0; ++p) {
+        for (i = 0; i < count; ++i) {
+            if (formats[i] == preferred[p]) {
+                g_vr.sc_format = preferred[p];
+                break;
+            }
+        }
+    }
+    if (g_vr.sc_format == 0) {
+        DebugMessage(M64MSG_ERROR, "VR: the runtime offers no RGBA8 swapchain format");
+        return 0;
+    }
+    g_vr.sc_srgb = (g_vr.sc_format == VR_GL_SRGB8_ALPHA8);
+
+    for (eye = 0; eye < 2; ++eye) {
+        XrSwapchainCreateInfo create_info;
+        XrSwapchainImageOpenGLKHR images[VR_MAX_SWAPCHAIN_IMAGES];
+
+        memset(&create_info, 0, sizeof(create_info));
+        create_info.type = XR_TYPE_SWAPCHAIN_CREATE_INFO;
+        create_info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+        create_info.format = g_vr.sc_format;
+        create_info.sampleCount = 1;
+        create_info.width = width;
+        create_info.height = height;
+        create_info.faceCount = 1;
+        create_info.arraySize = 1;
+        create_info.mipCount = 1;
+        if (!vr_xr_check(g_xr.CreateSwapchain(g_vr.session, &create_info, &g_vr.swapchain[eye]), "xrCreateSwapchain")) {
+            g_vr.swapchain[eye] = XR_NULL_HANDLE;
+            return 0;
+        }
+
+        memset(images, 0, sizeof(images));
+        for (i = 0; i < VR_MAX_SWAPCHAIN_IMAGES; ++i)
+            images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR;
+        if (!vr_xr_check(g_xr.EnumerateSwapchainImages(g_vr.swapchain[eye], 0, &count, NULL), "xrEnumerateSwapchainImages"))
+            return 0;
+        if (count == 0 || count > VR_MAX_SWAPCHAIN_IMAGES) {
+            DebugMessage(M64MSG_ERROR, "VR: unexpected swapchain image count %u", count);
+            return 0;
+        }
+        if (!vr_xr_check(g_xr.EnumerateSwapchainImages(g_vr.swapchain[eye], count, &count,
+                (XrSwapchainImageBaseHeader *) images), "xrEnumerateSwapchainImages"))
+            return 0;
+        g_vr.image_count[eye] = count;
+        for (i = 0; i < count; ++i)
+            g_vr.image_name[eye][i] = images[i].image;
+    }
+
+    g_vr.sc_width = width;
+    g_vr.sc_height = height;
+    vr_gl_disable_srgb_write();
+    DebugMessage(M64MSG_INFO, "VR: swapchains %ux%u per eye, %u images, format 0x%04x%s",
+                 width, height, g_vr.image_count[0], (unsigned int) g_vr.sc_format, g_vr.sc_srgb ? " (sRGB)" : "");
+    return 1;
+}
+
+static void vr_destroy_session(void)
+{
+    int eye;
+
+    for (eye = 0; eye < 2; ++eye) {
+        if (g_vr.swapchain[eye] != XR_NULL_HANDLE)
+            g_xr.DestroySwapchain(g_vr.swapchain[eye]);
+        g_vr.swapchain[eye] = XR_NULL_HANDLE;
+        g_vr.image_count[eye] = 0;
+        g_vr.acquired[eye] = 0;
+        g_vr.released_once[eye] = 0;
+    }
+    if (g_vr.local_space != XR_NULL_HANDLE)
+        g_xr.DestroySpace(g_vr.local_space);
+    g_vr.local_space = XR_NULL_HANDLE;
+    if (g_vr.session != XR_NULL_HANDLE)
+        g_xr.DestroySession(g_vr.session);
+    g_vr.session = XR_NULL_HANDLE;
+
+    g_vr.session_state = XR_SESSION_STATE_UNKNOWN;
+    g_vr.session_running = 0;
+    g_vr.lost = 0;
+    g_vr.frame_begun = 0;
+    g_vr.have_last_submit = 0;
+}
+
+/* ----------------------------------------------------------------- events */
+
+static void vr_end_frame(const m64p_vr_submit *submit);
+
+static void vr_session_state_changed(XrSessionState state)
+{
+    DebugMessage(M64MSG_INFO, "VR: session %s", vr_state_name(state));
+    g_vr.session_state = state;
+
+    switch (state) {
+    case XR_SESSION_STATE_READY: {
+        XrSessionBeginInfo begin_info;
+        memset(&begin_info, 0, sizeof(begin_info));
+        begin_info.type = XR_TYPE_SESSION_BEGIN_INFO;
+        begin_info.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+        if (vr_xr_check(g_xr.BeginSession(g_vr.session, &begin_info), "xrBeginSession"))
+            g_vr.session_running = 1;
+        break;
+    }
+    case XR_SESSION_STATE_STOPPING:
+        if (g_vr.frame_begun)
+            vr_end_frame(NULL);
+        vr_xr_check(g_xr.EndSession(g_vr.session), "xrEndSession");
+        g_vr.session_running = 0;
+        break;
+    case XR_SESSION_STATE_LOSS_PENDING:
+    case XR_SESSION_STATE_EXITING:
+        g_vr.lost = 1;
+        break;
+    default:
+        break;
+    }
+}
+
+static void vr_poll_events(void)
+{
+    XrEventDataBuffer event;
+
+    for (;;) {
+        memset(&event, 0, sizeof(event));
+        event.type = XR_TYPE_EVENT_DATA_BUFFER;
+        if (g_xr.PollEvent(g_vr.instance, &event) != XR_SUCCESS)
+            break;
+
+        switch (event.type) {
+        case XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: {
+            const XrEventDataSessionStateChanged *changed = (const XrEventDataSessionStateChanged *) &event;
+            if (changed->session == g_vr.session && g_vr.session != XR_NULL_HANDLE)
+                vr_session_state_changed(changed->state);
+            break;
+        }
+        case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
+            DebugMessage(M64MSG_WARNING, "VR: the OpenXR runtime is going away");
+            g_vr.lost = 1;
+            break;
+        case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING: {
+            const XrEventDataReferenceSpaceChangePending *change = (const XrEventDataReferenceSpaceChangePending *) &event;
+            if (change->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL)
+                g_vr.recenter_requested = 1;  /* the runtime recentred: take the new pose as home */
+            break;
+        }
+        case XR_TYPE_EVENT_DATA_EVENTS_LOST:
+            DebugMessage(M64MSG_WARNING, "VR: OpenXR events were lost");
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/* ------------------------------------------------------------- frame loop */
+
+static void vr_locate_views(XrTime display_time)
+{
+    XrViewLocateInfo locate_info;
+    XrViewState view_state;
+    XrView views[2];
+    uint32_t count = 0;
+
+    memset(&locate_info, 0, sizeof(locate_info));
+    locate_info.type = XR_TYPE_VIEW_LOCATE_INFO;
+    locate_info.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    locate_info.displayTime = display_time;
+    locate_info.space = g_vr.local_space;
+    memset(&view_state, 0, sizeof(view_state));
+    view_state.type = XR_TYPE_VIEW_STATE;
+    memset(views, 0, sizeof(views));
+    views[0].type = views[1].type = XR_TYPE_VIEW;
+
+    if (!vr_xr_check(g_xr.LocateViews(g_vr.session, &locate_info, &view_state, 2, &count, views), "xrLocateViews")
+        || count != 2)
+        return;
+
+    vr_views_update(views, view_state.viewStateFlags);
+    g_vr.frame.frame_id++;
+}
+
+static int vr_wait_begin_frame(void)
+{
+    XrFrameWaitInfo wait_info;
+    XrFrameState frame_state;
+    XrFrameBeginInfo begin_info;
+    XrResult result;
+
+    memset(&wait_info, 0, sizeof(wait_info));
+    wait_info.type = XR_TYPE_FRAME_WAIT_INFO;
+    memset(&frame_state, 0, sizeof(frame_state));
+    frame_state.type = XR_TYPE_FRAME_STATE;
+    if (!vr_xr_check(g_xr.WaitFrame(g_vr.session, &wait_info, &frame_state), "xrWaitFrame"))
+        return 0;
+    g_vr.last_wait_host_ns = vr_host_time_ns();
+
+    memset(&begin_info, 0, sizeof(begin_info));
+    begin_info.type = XR_TYPE_FRAME_BEGIN_INFO;
+    result = g_xr.BeginFrame(g_vr.session, &begin_info);  /* XR_FRAME_DISCARDED is a success code */
+    if (!vr_xr_check(result, "xrBeginFrame"))
+        return 0;
+
+    g_vr.frame_begun = 1;
+    g_vr.frame_state = frame_state;
+    g_vr.frame.display_time = frame_state.predictedDisplayTime;
+    g_vr.frame.display_period = frame_state.predictedDisplayPeriod;
+    if (frame_state.shouldRender)
+        vr_locate_views(frame_state.predictedDisplayTime);
+    return 1;
+}
+
+static XrSwapchainSubImage vr_sub_image(int eye, const m64p_vr_rect *rect)
+{
+    XrSwapchainSubImage sub;
+    int32_t x = rect->x < 0 ? 0 : rect->x;
+    int32_t y = rect->y < 0 ? 0 : rect->y;
+    int32_t w = rect->width, h = rect->height;
+
+    if (x > (int32_t) g_vr.sc_width - 1) x = (int32_t) g_vr.sc_width - 1;
+    if (y > (int32_t) g_vr.sc_height - 1) y = (int32_t) g_vr.sc_height - 1;
+    if (w <= 0 || x + w > (int32_t) g_vr.sc_width) w = (int32_t) g_vr.sc_width - x;
+    if (h <= 0 || y + h > (int32_t) g_vr.sc_height) h = (int32_t) g_vr.sc_height - y;
+
+    memset(&sub, 0, sizeof(sub));
+    sub.swapchain = g_vr.swapchain[eye];
+    sub.imageRect.offset.x = x;
+    sub.imageRect.offset.y = y;
+    sub.imageRect.extent.width = w;
+    sub.imageRect.extent.height = h;
+    sub.imageArrayIndex = 0;
+    return sub;
+}
+
+static XrCompositionLayerQuad vr_screen_quad(int eye, XrEyeVisibility visibility, const m64p_vr_submit *submit)
+{
+    XrCompositionLayerQuad quad;
+    const float aspect = submit->quad_aspect > 0.01f ? submit->quad_aspect : 4.0f / 3.0f;
+
+    memset(&quad, 0, sizeof(quad));
+    quad.type = XR_TYPE_COMPOSITION_LAYER_QUAD;
+    quad.space = g_vr.local_space;
+    quad.eyeVisibility = visibility;
+    quad.subImage = vr_sub_image(eye, &submit->rect[eye]);
+    quad.pose = vr_screen_pose();
+    quad.size.height = g_vr.cfg.screen_height;
+    quad.size.width = g_vr.cfg.screen_height * aspect;
+    return quad;
+}
+
+static void vr_end_frame(const m64p_vr_submit *submit)
+{
+    XrCompositionLayerProjectionView projection_views[2];
+    XrCompositionLayerProjection projection;
+    XrCompositionLayerQuad quads[2];
+    const XrCompositionLayerBaseHeader *layers[2];
+    uint32_t layer_count = 0;
+    XrFrameEndInfo end_info;
+    XrResult result;
+    int eye;
+
+    if (!g_vr.frame_begun)
+        return;
+
+    if (submit != NULL && g_vr.frame_state.shouldRender) {
+        switch (submit->layer) {
+        case M64VR_LAYER_PROJECTION:
+            if (!g_vr.released_once[0] || !g_vr.released_once[1])
+                break;
+            memset(projection_views, 0, sizeof(projection_views));
+            for (eye = 0; eye < 2; ++eye) {
+                const m64p_vr_view *view = &submit->view[eye];
+                projection_views[eye].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+                projection_views[eye].pose.orientation.x = view->pose.qx;
+                projection_views[eye].pose.orientation.y = view->pose.qy;
+                projection_views[eye].pose.orientation.z = view->pose.qz;
+                projection_views[eye].pose.orientation.w = view->pose.qw;
+                projection_views[eye].pose.position.x = view->pose.px;
+                projection_views[eye].pose.position.y = view->pose.py;
+                projection_views[eye].pose.position.z = view->pose.pz;
+                projection_views[eye].fov.angleLeft = view->fov.left;
+                projection_views[eye].fov.angleRight = view->fov.right;
+                projection_views[eye].fov.angleUp = view->fov.up;
+                projection_views[eye].fov.angleDown = view->fov.down;
+                projection_views[eye].subImage = vr_sub_image(eye, &submit->rect[eye]);
+            }
+            memset(&projection, 0, sizeof(projection));
+            projection.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
+            projection.space = g_vr.local_space;
+            projection.viewCount = 2;
+            projection.views = projection_views;
+            layers[layer_count++] = (const XrCompositionLayerBaseHeader *) &projection;
+            break;
+        case M64VR_LAYER_QUAD_STEREO:
+            if (g_vr.released_once[0] && g_vr.released_once[1]) {
+                quads[0] = vr_screen_quad(0, XR_EYE_VISIBILITY_LEFT, submit);
+                quads[1] = vr_screen_quad(1, XR_EYE_VISIBILITY_RIGHT, submit);
+                layers[layer_count++] = (const XrCompositionLayerBaseHeader *) &quads[0];
+                layers[layer_count++] = (const XrCompositionLayerBaseHeader *) &quads[1];
+                break;
+            }
+            /* fall through: only eye 0 holds a picture */
+        case M64VR_LAYER_QUAD_MONO:
+            if (!g_vr.released_once[0])
+                break;
+            quads[0] = vr_screen_quad(0, XR_EYE_VISIBILITY_BOTH, submit);
+            layers[layer_count++] = (const XrCompositionLayerBaseHeader *) &quads[0];
+            break;
+        case M64VR_LAYER_NONE:
+        default:
+            break;
+        }
+    }
+
+    memset(&end_info, 0, sizeof(end_info));
+    end_info.type = XR_TYPE_FRAME_END_INFO;
+    end_info.displayTime = g_vr.frame_state.predictedDisplayTime;
+    end_info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    end_info.layerCount = layer_count;
+    end_info.layers = layer_count > 0 ? layers : NULL;
+    result = g_xr.EndFrame(g_vr.session, &end_info);
+    g_vr.frame_begun = 0;
+    g_vr.frames_ended++;
+
+    if (XR_FAILED(result) && l_EndFrameErrors < 10) {
+        ++l_EndFrameErrors;
+        vr_xr_check(result, "xrEndFrame");
+    }
+    if (g_vr.frames_ended % 3600 == 0) {
+        DebugMessage(M64MSG_VERBOSE, "VR: %llu frames, %llu repeated without a new picture",
+                     (unsigned long long) g_vr.frames_ended, (unsigned long long) g_vr.frames_repeated);
+    }
+}
+
+void vr_frame_tick(int speed_limited)
+{
+    if (g_vr.session == XR_NULL_HANDLE)
+        return;
+
+    /* Without the speed limiter, xrWaitFrame must not hold emulation to the
+     * headset rate: cycle a frame only once a display period has passed. */
+    if (!speed_limited && g_vr.frame_begun) {
+        const int64_t period = g_vr.frame_state.predictedDisplayPeriod > 0
+                             ? g_vr.frame_state.predictedDisplayPeriod : 11111111;
+        if (vr_host_time_ns() - g_vr.last_wait_host_ns < period)
+            return;
+    }
+
+    if (g_vr.frame_begun) {
+        /* The plugin showed nothing new this VI: show the last pictures again. */
+        g_vr.frames_repeated++;
+        vr_end_frame(g_vr.have_last_submit ? &g_vr.last_submit : NULL);
+    }
+
+    vr_poll_events();
+    if (g_vr.session_running && !g_vr.lost)
+        vr_wait_begin_frame();
+}
+
+int vr_idle_frame(void)
+{
+    if (g_vr.session == XR_NULL_HANDLE)
+        return 0;
+
+    if (g_vr.frame_begun)
+        vr_end_frame(g_vr.have_last_submit ? &g_vr.last_submit : NULL);
+    vr_poll_events();
+    if (g_vr.session_running && !g_vr.lost)
+        return vr_wait_begin_frame();
+    return 0;
+}
+
+void vr_on_video_quit(void)
+{
+    if (g_vr.session != XR_NULL_HANDLE) {
+        DebugMessage(M64MSG_WARNING, "VR: the video plugin closed its window without VR_Shutdown");
+        VR_Shutdown();
+    }
+}
+
+void vr_core_shutdown(void)
+{
+    /* No graphics context is current here; the plugin should have ended the
+     * session. Destroying the instance releases whatever is left. */
+    g_vr.session = XR_NULL_HANDLE;
+    g_vr.local_space = XR_NULL_HANDLE;
+    g_vr.swapchain[0] = g_vr.swapchain[1] = XR_NULL_HANDLE;
+    vr_destroy_instance();
+    vr_unload_loader();
+    memset(&g_vr, 0, sizeof(g_vr));
+}
+
+/* ---------------------------------------------------------------- exports */
+
+EXPORT int CALL VR_IsEnabled(void)
+{
+    return vr_is_enabled();
+}
+
+EXPORT m64p_error CALL VR_Init(m64p_vr_gfx_api api, const void *binding, m64p_vr_swapchain_info *info)
+{
+    if (info == NULL || info->size < sizeof(m64p_vr_swapchain_info))
+        return M64ERR_INPUT_ASSERT;
+    if (g_vr.session != XR_NULL_HANDLE)
+        return M64ERR_ALREADY_INIT;
+
+    vr_config_load(&g_vr.cfg);
+    if (!g_vr.cfg.enabled)
+        return M64ERR_INVALID_STATE;
+    if (api != M64VR_GFX_OPENGL)
+        return M64ERR_UNSUPPORTED;
+
+    if (!vr_create_instance())
+        return M64ERR_SYSTEM_FAIL;
+    if (!vr_get_system() || !vr_create_session(api, binding) || !vr_create_swapchains()) {
+        vr_destroy_session();
+        return M64ERR_SYSTEM_FAIL;
+    }
+
+    vr_views_reset();
+    g_vr.frame_begun = 0;
+    g_vr.have_last_submit = 0;
+    g_vr.frames_ended = 0;
+    g_vr.frames_repeated = 0;
+    g_vr.recenter_requested = 0;
+    l_EndFrameErrors = 0;
+
+    info->width = g_vr.sc_width;
+    info->height = g_vr.sc_height;
+    info->format = g_vr.sc_format;
+    info->is_srgb = (uint32_t) g_vr.sc_srgb;
+
+    vr_poll_events();  /* usually IDLE then READY: the session begins right away */
+    return M64ERR_SUCCESS;
+}
+
+EXPORT m64p_error CALL VR_Shutdown(void)
+{
+    int i;
+
+    if (g_vr.session == XR_NULL_HANDLE)
+        return M64ERR_NOT_INIT;
+
+    if (g_vr.frame_begun)
+        vr_end_frame(NULL);
+
+    if (g_vr.session_running && !g_vr.lost) {
+        vr_xr_check(g_xr.RequestExitSession(g_vr.session), "xrRequestExitSession");
+        /* Keep the frame loop going until the runtime says STOPPING. */
+        for (i = 0; i < 200 && g_vr.session_running; ++i) {
+            vr_poll_events();
+            if (!g_vr.session_running)
+                break;
+            if (vr_wait_begin_frame())
+                vr_end_frame(NULL);
+            else
+                vr_sleep_ms(5);
+        }
+    }
+
+    DebugMessage(M64MSG_INFO, "VR: session closed after %llu frames (%llu repeated without a new picture)",
+                 (unsigned long long) g_vr.frames_ended, (unsigned long long) g_vr.frames_repeated);
+    vr_destroy_session();
+    return M64ERR_SUCCESS;
+}
+
+EXPORT m64p_vr_state CALL VR_GetState(void)
+{
+    if (g_vr.session == XR_NULL_HANDLE)
+        return vr_is_enabled() ? M64VR_STATE_UNAVAILABLE : M64VR_STATE_DISABLED;
+    if (g_vr.lost)
+        return M64VR_STATE_LOST;
+    if (!g_vr.session_running)
+        return M64VR_STATE_IDLE;
+    switch (g_vr.session_state) {
+    case XR_SESSION_STATE_FOCUSED: return M64VR_STATE_FOCUSED;
+    case XR_SESSION_STATE_VISIBLE: return M64VR_STATE_VISIBLE;
+    default: return M64VR_STATE_RUNNING;
+    }
+}
+
+EXPORT m64p_error CALL VR_GetFrame(m64p_vr_frame *frame)
+{
+    if (frame == NULL || frame->size < sizeof(m64p_vr_frame))
+        return M64ERR_INPUT_ASSERT;
+    if (g_vr.session == XR_NULL_HANDLE)
+        return M64ERR_INVALID_STATE;
+
+    *frame = g_vr.frame;
+    frame->size = sizeof(m64p_vr_frame);
+    if (g_vr.frame_begun && g_vr.frame_state.shouldRender)
+        frame->flags |= M64VR_FRAME_SHOULD_RENDER;
+    else
+        frame->flags &= ~M64VR_FRAME_SHOULD_RENDER;
+    return M64ERR_SUCCESS;
+}
+
+EXPORT m64p_error CALL VR_AcquireImage(int eye, uint64_t *image)
+{
+    XrSwapchainImageAcquireInfo acquire_info;
+    XrSwapchainImageWaitInfo wait_info;
+    uint32_t index = 0;
+
+    if (eye < 0 || eye > 1 || image == NULL)
+        return M64ERR_INPUT_ASSERT;
+    if (g_vr.session == XR_NULL_HANDLE || g_vr.swapchain[eye] == XR_NULL_HANDLE)
+        return M64ERR_INVALID_STATE;
+
+    if (!g_vr.acquired[eye]) {
+        memset(&acquire_info, 0, sizeof(acquire_info));
+        acquire_info.type = XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO;
+        if (!vr_xr_check(g_xr.AcquireSwapchainImage(g_vr.swapchain[eye], &acquire_info, &index), "xrAcquireSwapchainImage"))
+            return M64ERR_SYSTEM_FAIL;
+        memset(&wait_info, 0, sizeof(wait_info));
+        wait_info.type = XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO;
+        wait_info.timeout = XR_INFINITE_DURATION;
+        if (!vr_xr_check(g_xr.WaitSwapchainImage(g_vr.swapchain[eye], &wait_info), "xrWaitSwapchainImage"))
+            return M64ERR_SYSTEM_FAIL;
+        g_vr.acquired[eye] = 1;
+        g_vr.acquired_index[eye] = index;
+    }
+
+    *image = g_vr.image_name[eye][g_vr.acquired_index[eye]];
+    return M64ERR_SUCCESS;
+}
+
+EXPORT m64p_error CALL VR_ReleaseImage(int eye)
+{
+    XrSwapchainImageReleaseInfo release_info;
+
+    if (eye < 0 || eye > 1)
+        return M64ERR_INPUT_ASSERT;
+    if (g_vr.session == XR_NULL_HANDLE || !g_vr.acquired[eye])
+        return M64ERR_INVALID_STATE;
+
+    vr_gl_flush();
+    memset(&release_info, 0, sizeof(release_info));
+    release_info.type = XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO;
+    g_vr.acquired[eye] = 0;
+    if (!vr_xr_check(g_xr.ReleaseSwapchainImage(g_vr.swapchain[eye], &release_info), "xrReleaseSwapchainImage"))
+        return M64ERR_SYSTEM_FAIL;
+    g_vr.released_once[eye] = 1;
+    return M64ERR_SUCCESS;
+}
+
+EXPORT m64p_error CALL VR_Submit(const m64p_vr_submit *submit)
+{
+    if (submit == NULL || submit->size < sizeof(m64p_vr_submit))
+        return M64ERR_INPUT_ASSERT;
+    if (g_vr.session == XR_NULL_HANDLE)
+        return M64ERR_INVALID_STATE;
+
+    g_vr.last_submit = *submit;
+    g_vr.last_submit.size = sizeof(m64p_vr_submit);
+    g_vr.have_last_submit = 1;
+    if (g_vr.frame_begun)
+        vr_end_frame(&g_vr.last_submit);
+    return M64ERR_SUCCESS;
+}
+
+EXPORT m64p_error CALL VR_Recenter(void)
+{
+    g_vr.recenter_requested = 1;
+    return M64ERR_SUCCESS;
+}

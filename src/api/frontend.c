@@ -52,6 +52,7 @@
 #include "main/netplay.h"
 #include "plugin/plugin.h"
 #include "vidext.h"
+#include "vr/vr.h"
 
 /* some local state variables */
 static int l_CoreInit = 0;
@@ -104,6 +105,8 @@ EXPORT m64p_error CALL CoreStartup(int APIVersion, const char *ConfigPath, const
     if (!main_set_core_defaults())
         return M64ERR_INTERNAL;
 
+    vr_set_core_defaults();
+
     /* allocate base memory */
     g_mem_base = init_mem_base();
     if (g_mem_base == NULL) {
@@ -125,6 +128,7 @@ EXPORT m64p_error CALL CoreShutdown(void)
         return M64ERR_NOT_INIT;
 
     /* close down some core sub-systems */
+    vr_core_shutdown();
     romdatabase_close();
     ConfigShutdown();
     workqueue_shutdown();

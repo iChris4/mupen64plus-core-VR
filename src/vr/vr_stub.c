@@ -1,0 +1,76 @@
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
+ *   Mupen64plus-core - vr/vr_stub.c                                       *
+ *   Mupen64Plus homepage: https://mupen64plus.org/                        *
+ *   Copyright (C) 2026 iChris4                                            *
+ *                                                                         *
+ *   This program is free software; you can redistribute it and/or modify  *
+ *   it under the terms of the GNU General Public License as published by  *
+ *   the Free Software Foundation; either version 2 of the License, or     *
+ *   (at your option) any later version.                                   *
+ *                                                                         *
+ *   This program is distributed in the hope that it will be useful,       *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+ *   GNU General Public License for more details.                          *
+ *                                                                         *
+ *   You should have received a copy of the GNU General Public License     *
+ *   along with this program; if not, write to the                         *
+ *   Free Software Foundation, Inc.,                                       *
+ *   51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.          *
+ * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+
+/* The VR_* exports of a core built without VR support (VR=0). */
+
+#define M64P_CORE_PROTOTYPES 1
+#include "api/m64p_types.h"
+#include "api/m64p_vr.h"
+
+EXPORT int CALL VR_IsEnabled(void)
+{
+    return 0;
+}
+
+EXPORT m64p_error CALL VR_Init(m64p_vr_gfx_api api, const void *binding, m64p_vr_swapchain_info *info)
+{
+    (void) api; (void) binding; (void) info;
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL VR_Shutdown(void)
+{
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_vr_state CALL VR_GetState(void)
+{
+    return M64VR_STATE_DISABLED;
+}
+
+EXPORT m64p_error CALL VR_GetFrame(m64p_vr_frame *frame)
+{
+    (void) frame;
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL VR_AcquireImage(int eye, uint64_t *image)
+{
+    (void) eye; (void) image;
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL VR_ReleaseImage(int eye)
+{
+    (void) eye;
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL VR_Submit(const m64p_vr_submit *submit)
+{
+    (void) submit;
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL VR_Recenter(void)
+{
+    return M64ERR_UNSUPPORTED;
+}

@@ -82,6 +82,7 @@
 #include "screenshot.h"
 #include "util.h"
 #include "netplay.h"
+#include "vr/vr.h"
 
 #ifdef DBG
 #include "debugger/dbg_debugger.h"
@@ -1061,7 +1062,9 @@ static void pause_loop(void)
         VidExt_GL_SwapBuffers();
         while(g_rom_pause)
         {
-            SDL_Delay(10);
+            /* in VR, keep the headset showing the last picture; the runtime paces this loop */
+            if (!vr_idle_frame())
+                SDL_Delay(10);
             main_check_inputs();
         }
     }
@@ -1078,6 +1081,7 @@ void new_vi(void)
     gs_apply_cheats(&g_cheat_ctx);
 
     apply_speed_limiter();
+    vr_frame_tick(l_MainSpeedLimit);
     main_check_inputs();
 
     pause_loop();
