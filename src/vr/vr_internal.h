@@ -141,6 +141,8 @@ struct vr_state {
     volatile int recenter_requested;
 
     struct vr_config cfg;
+
+    int sim;                    /* simulated headset (vr_sim.c) instead of OpenXR */
 };
 
 extern struct vr_state g_vr;
@@ -159,6 +161,18 @@ int vr_gl_fill_binding(void *binding_storage, size_t storage_size, const void **
 void vr_gl_get_version(int *major, int *minor);
 void vr_gl_flush(void);
 void vr_gl_disable_srgb_write(void);
+int vr_gl_sim_create_textures(uint32_t *names, unsigned int count, unsigned int width, unsigned int height);
+void vr_gl_sim_delete_textures(uint32_t *names, unsigned int count);
+int vr_gl_sim_write_bmp(uint32_t name, unsigned int width, unsigned int height, const char *path);
+
+/* vr_sim.c */
+int vr_sim_requested(void);
+m64p_error vr_sim_init(m64p_vr_swapchain_info *info);
+void vr_sim_shutdown(void);
+void vr_sim_tick(void);
+m64p_error vr_sim_acquire(int eye, uint64_t *image);
+m64p_error vr_sim_release(int eye);
+m64p_error vr_sim_submit(const m64p_vr_submit *submit);
 
 /* vr_session.c */
 int vr_xr_check(XrResult result, const char *what);
