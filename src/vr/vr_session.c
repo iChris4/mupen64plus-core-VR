@@ -771,6 +771,10 @@ static void vr_end_frame(const m64p_vr_submit *submit)
 
 void vr_frame_tick(int speed_limited)
 {
+    if (g_vr.sim) {
+        vr_sim_tick();
+        return;
+    }
     if (g_vr.session == XR_NULL_HANDLE)
         return;
 
@@ -809,7 +813,7 @@ int vr_idle_frame(void)
 
 void vr_on_video_quit(void)
 {
-    if (g_vr.session != XR_NULL_HANDLE) {
+    if (g_vr.session != XR_NULL_HANDLE || g_vr.sim) {
         DebugMessage(M64MSG_WARNING, "VR: the video plugin closed its window without VR_Shutdown");
         VR_Shutdown();
     }
@@ -838,7 +842,7 @@ EXPORT m64p_error CALL VR_Init(m64p_vr_gfx_api api, const void *binding, m64p_vr
 {
     if (info == NULL || info->size < sizeof(m64p_vr_swapchain_info))
         return M64ERR_INPUT_ASSERT;
-    if (g_vr.session != XR_NULL_HANDLE)
+    if (g_vr.session != XR_NULL_HANDLE || g_vr.sim)
         return M64ERR_ALREADY_INIT;
 
     vr_config_load(&g_vr.cfg);
@@ -846,6 +850,17 @@ EXPORT m64p_error CALL VR_Init(m64p_vr_gfx_api api, const void *binding, m64p_vr
         return M64ERR_INVALID_STATE;
     if (api != M64VR_GFX_OPENGL)
         return M64ERR_UNSUPPORTED;
+
+    if (vr_sim_requested()) {
+        g_vr.frame_begun = 0;
+        g_vr.have_last_submit = 0;
+        g_vr.frames_ended = 0;
+        g_vr.frames_repeated = 0;
+        g_vr.recenter_requested = 0;
+        g_vr.acquired[0] = g_vr.acquired[1] = 0;
+        g_vr.released_once[0] = g_vr.released_once[1] = 0;
+        return vr_sim_init(info);
+    }
 
     if (!vr_create_instance())
         return M64ERR_SYSTEM_FAIL;
@@ -875,6 +890,10 @@ EXPORT m64p_error CALL VR_Shutdown(void)
 {
     int i;
 
+    if (g_vr.sim) {
+        vr_sim_shutdown();
+        return M64ERR_SUCCESS;
+    }
     if (g_vr.session == XR_NULL_HANDLE)
         return M64ERR_NOT_INIT;
 
@@ -903,6 +922,8 @@ EXPORT m64p_error CALL VR_Shutdown(void)
 
 EXPORT m64p_vr_state CALL VR_GetState(void)
 {
+    if (g_vr.sim)
+        return M64VR_STATE_FOCUSED;
     if (g_vr.session == XR_NULL_HANDLE)
         return vr_is_enabled() ? M64VR_STATE_UNAVAILABLE : M64VR_STATE_DISABLED;
     if (g_vr.lost)
@@ -920,12 +941,12 @@ EXPORT m64p_error CALL VR_GetFrame(m64p_vr_frame *frame)
 {
     if (frame == NULL || frame->size < sizeof(m64p_vr_frame))
         return M64ERR_INPUT_ASSERT;
-    if (g_vr.session == XR_NULL_HANDLE)
+    if (g_vr.session == XR_NULL_HANDLE && !g_vr.sim)
         return M64ERR_INVALID_STATE;
 
     *frame = g_vr.frame;
     frame->size = sizeof(m64p_vr_frame);
-    if (g_vr.frame_begun && g_vr.frame_state.shouldRender)
+    if (g_vr.sim || (g_vr.frame_begun && g_vr.frame_state.shouldRender))
         frame->flags |= M64VR_FRAME_SHOULD_RENDER;
     else
         frame->flags &= ~M64VR_FRAME_SHOULD_RENDER;
@@ -940,6 +961,8 @@ EXPORT m64p_error CALL VR_AcquireImage(int eye, uint64_t *image)
 
     if (eye < 0 || eye > 1 || image == NULL)
         return M64ERR_INPUT_ASSERT;
+    if (g_vr.sim)
+        return vr_sim_acquire(eye, image);
     if (g_vr.session == XR_NULL_HANDLE || g_vr.swapchain[eye] == XR_NULL_HANDLE)
         return M64ERR_INVALID_STATE;
 
@@ -967,6 +990,8 @@ EXPORT m64p_error CALL VR_ReleaseImage(int eye)
 
     if (eye < 0 || eye > 1)
         return M64ERR_INPUT_ASSERT;
+    if (g_vr.sim)
+        return vr_sim_release(eye);
     if (g_vr.session == XR_NULL_HANDLE || !g_vr.acquired[eye])
         return M64ERR_INVALID_STATE;
 
@@ -984,6 +1009,8 @@ EXPORT m64p_error CALL VR_Submit(const m64p_vr_submit *submit)
 {
     if (submit == NULL || submit->size < sizeof(m64p_vr_submit))
         return M64ERR_INPUT_ASSERT;
+    if (g_vr.sim)
+        return vr_sim_submit(submit);
     if (g_vr.session == XR_NULL_HANDLE)
         return M64ERR_INVALID_STATE;
 
