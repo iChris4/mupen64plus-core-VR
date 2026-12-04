@@ -36,11 +36,15 @@ void vr_set_core_defaults(void);
 void vr_core_shutdown(void);
 /* 1 when [VR] Enabled is true. */
 int vr_is_enabled(void);
-/* new_vi, after the speed limiter: ends a frame the plugin did not submit, polls
- * events, then waits for and begins the next frame and locates its views. */
+/* new_vi, after the speed limiter: cycles a headset frame if one is due (see
+ * vr_session.c), holding emulation for at most a couple of milliseconds, not at
+ * all without the speed limiter. */
 void vr_frame_tick(int speed_limited);
-/* pause_loop: keeps the session alive with the last submitted images. Returns 1
- * when it was paced by the runtime, 0 when the caller should sleep. */
+/* The speed limiter's sleep: sleeps _ms, cycling headset frames as they come
+ * due. Returns 0 when there is no session (the caller sleeps itself). */
+int vr_pace_ms(double ms);
+/* pause_loop: keeps the headset showing the last pictures. Returns 1 when it
+ * slept, 0 when the caller should. */
 int vr_idle_frame(void);
 /* VidExt_Quit: safety net in case the plugin did not call VR_Shutdown. */
 void vr_on_video_quit(void);
@@ -51,6 +55,7 @@ static osal_inline void vr_set_core_defaults(void) {}
 static osal_inline void vr_core_shutdown(void) {}
 static osal_inline int vr_is_enabled(void) { return 0; }
 static osal_inline void vr_frame_tick(int speed_limited) { (void)speed_limited; }
+static osal_inline int vr_pace_ms(double ms) { (void)ms; return 0; }
 static osal_inline int vr_idle_frame(void) { return 0; }
 static osal_inline void vr_on_video_quit(void) {}
 

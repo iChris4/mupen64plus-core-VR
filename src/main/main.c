@@ -1023,7 +1023,9 @@ static void apply_speed_limiter(void)
     if(l_MainSpeedLimit && sleepTime > 0 && sleepTime < maxSleepNeeded*SpeedFactorMultiple)
     {
         while(sleepTime >= 0) {
-            SDL_Delay((unsigned int) sleepTime);
+            /* in VR, the headset's frames are cycled meanwhile */
+            if (!vr_pace_ms(sleepTime))
+                SDL_Delay((unsigned int) sleepTime);
 
             CurrentFPSTime = SDL_GetTicks();
             elapsedRealTime = CurrentFPSTime - StartFPSTime;

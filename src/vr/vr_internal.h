@@ -128,7 +128,8 @@ struct vr_state {
     /* frame loop */
     int frame_begun;            /* xrBeginFrame called, xrEndFrame pending */
     XrFrameState frame_state;
-    int64_t last_wait_host_ns;
+    int64_t last_wait_host_ns;  /* when xrWaitFrame last returned */
+    int64_t cadence_ns;         /* how often xrWaitFrame returns (vr_note_wait) */
     m64p_vr_frame frame;        /* views from the last xrLocateViews */
     m64p_vr_submit last_submit; /* layers re-submitted on frames the plugin did not present */
     int have_last_submit;
@@ -169,7 +170,8 @@ int vr_gl_sim_write_bmp(uint32_t name, unsigned int width, unsigned int height, 
 int vr_sim_requested(void);
 m64p_error vr_sim_init(m64p_vr_swapchain_info *info);
 void vr_sim_shutdown(void);
-void vr_sim_tick(void);
+int vr_sim_wait_begin(void);
+void vr_sim_end_frame(void);
 m64p_error vr_sim_acquire(int eye, uint64_t *image);
 m64p_error vr_sim_release(int eye);
 m64p_error vr_sim_submit(const m64p_vr_submit *submit);
@@ -177,5 +179,6 @@ m64p_error vr_sim_submit(const m64p_vr_submit *submit);
 /* vr_session.c */
 int vr_xr_check(XrResult result, const char *what);
 int64_t vr_host_time_ns(void);
+void vr_sleep_ms(unsigned int ms);
 
 #endif /* #define M64P_VR_INTERNAL_H */
