@@ -31,7 +31,11 @@
  *   M64P_VR_SIM_SIZE=WxH            eye image size (default 1248x1344)
  *   M64P_VR_SIM_DUMP=dir            write eye images to this directory
  *   M64P_VR_SIM_DUMP_AT=n1,n2,...   ... for these pictures (submit count)
- *   M64P_VR_SIM_QUIT=1              stop emulation after the last dump */
+ *   M64P_VR_SIM_QUIT=1              stop emulation after the last dump
+ *   M64P_VR_SIM_HZ=n                display rate of the simulated runtime (90)
+ *   M64P_VR_SIM_THROTTLE=n          it takes a frame every n display periods
+ *                                   (1; SteamVR throttles to 2 when an app is
+ *                                   late) */
 
 #include <math.h>
 #include <stdio.h>
@@ -57,7 +61,9 @@ static struct {
     unsigned int dumps_done;
     int quit;
     uint64_t submits;
-    int submitted_this_tick;
+    int64_t period_ns;
+    int throttle;
+    int64_t slot_ns;            /* when the last frame was given */
 } l_sim;
 
 static int env_true(const char *name)
@@ -172,6 +178,10 @@ m64p_error vr_sim_init(m64p_vr_swapchain_info *info)
         }
     }
     l_sim.quit = env_true("M64P_VR_SIM_QUIT");
+    value = getenv("M64P_VR_SIM_HZ");
+    l_sim.period_ns = 1000000000LL / (value != NULL && atoi(value) >= 30 && atoi(value) <= 240 ? atoi(value) : 90);
+    value = getenv("M64P_VR_SIM_THROTTLE");
+    l_sim.throttle = value != NULL && atoi(value) >= 1 && atoi(value) <= 4 ? atoi(value) : 1;
 
     for (eye = 0; eye < 2; ++eye) {
         if (!vr_gl_sim_create_textures(l_sim.texture[eye], VR_SIM_IMAGES, width, height)) {
@@ -197,9 +207,10 @@ m64p_error vr_sim_init(m64p_vr_swapchain_info *info)
     info->format = VR_GL_RGBA8;
     info->is_srgb = 0;
 
-    DebugMessage(M64MSG_INFO, "VR: simulated headset, eye images %ux%u, head (%.0f, %.0f, %.0f) deg (%.3f, %.3f, %.3f) m%s",
+    DebugMessage(M64MSG_INFO, "VR: simulated headset, eye images %ux%u, head (%.0f, %.0f, %.0f) deg (%.3f, %.3f, %.3f) m, "
+                 "%.0f Hz, a frame every %d periods%s",
                  width, height, l_sim.head[0], l_sim.head[1], l_sim.head[2], l_sim.head[3], l_sim.head[4], l_sim.head[5],
-                 l_sim.dump_count > 0 ? ", dumping pictures" : "");
+                 1e9 / (double) l_sim.period_ns, l_sim.throttle, l_sim.dump_count > 0 ? ", dumping pictures" : "");
     return M64ERR_SUCCESS;
 }
 
@@ -212,13 +223,39 @@ void vr_sim_shutdown(void)
     g_vr.sim = 0;
 }
 
-void vr_sim_tick(void)
+/* xrWaitFrame and xrBeginFrame of a runtime giving a frame every throttle
+ * display periods: blocks until the next one, or returns at once when the
+ * caller is late. */
+int vr_sim_wait_begin(void)
 {
-    if (!l_sim.submitted_this_tick)
-        g_vr.frames_repeated++;
-    l_sim.submitted_this_tick = 0;
-    g_vr.frames_ended++;
+    const int64_t period = l_sim.period_ns * l_sim.throttle;
+    int64_t now = vr_host_time_ns();
+
+    if (l_sim.slot_ns == 0 || now - l_sim.slot_ns > 8 * period) {
+        l_sim.slot_ns = now;
+    } else {
+        l_sim.slot_ns += period;
+        while (l_sim.slot_ns + period <= now)
+            l_sim.slot_ns += period;
+    }
+    while ((now = vr_host_time_ns()) < l_sim.slot_ns) {
+        const int64_t left = l_sim.slot_ns - now;
+        vr_sleep_ms(left >= 2000000 ? (unsigned int) (left / 1000000) - 1 : 0);
+    }
+
+    g_vr.last_wait_host_ns = now;
+    g_vr.frame_state.predictedDisplayPeriod = l_sim.period_ns;
+    g_vr.frame_state.predictedDisplayTime = l_sim.slot_ns + 2 * l_sim.period_ns;
+    g_vr.frame_state.shouldRender = XR_TRUE;
+    g_vr.frame_begun = 1;
     vr_sim_locate();
+    return 1;
+}
+
+void vr_sim_end_frame(void)
+{
+    g_vr.frame_begun = 0;
+    g_vr.frames_ended++;
 }
 
 m64p_error vr_sim_acquire(int eye, uint64_t *image)
@@ -283,7 +320,6 @@ static void vr_sim_dump(const m64p_vr_submit *submit)
 m64p_error vr_sim_submit(const m64p_vr_submit *submit)
 {
     l_sim.submits++;
-    l_sim.submitted_this_tick = 1;
     if (l_sim.dump_count > 0 && l_sim.dumps_done < l_sim.dump_count)
         vr_sim_dump(submit);
     return M64ERR_SUCCESS;
