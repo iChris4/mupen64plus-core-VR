@@ -26,6 +26,8 @@
 #if !defined(M64P_VR_VR_H)
 #define M64P_VR_VR_H
 
+#include <stdint.h>
+
 #include "osal/preproc.h"
 
 #ifdef M64P_VR
@@ -48,6 +50,12 @@ int vr_pace_ms(double ms);
 int vr_idle_frame(void);
 /* VidExt_Quit: safety net in case the plugin did not call VR_Shutdown. */
 void vr_on_video_quit(void);
+/* The input plugin's reading of controller _control_id (0 to 3), in the
+ * BUTTONS layout: adds the VR controllers when they drive that controller
+ * ([VR] ControllerPort) and returns 1, so it counts as plugged in. */
+int vr_controller_merge(int control_id, uint32_t *input);
+/* The game turned the rumble pak of controller _control_id on or off. */
+void vr_controller_rumble(int control_id, int on);
 
 #else
 
@@ -58,6 +66,8 @@ static osal_inline void vr_frame_tick(int speed_limited) { (void)speed_limited; 
 static osal_inline int vr_pace_ms(double ms) { (void)ms; return 0; }
 static osal_inline int vr_idle_frame(void) { return 0; }
 static osal_inline void vr_on_video_quit(void) {}
+static osal_inline int vr_controller_merge(int control_id, uint32_t *input) { (void)control_id; (void)input; return 0; }
+static osal_inline void vr_controller_rumble(int control_id, int on) { (void)control_id; (void)on; }
 
 #endif
 

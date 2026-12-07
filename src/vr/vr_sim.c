@@ -35,7 +35,12 @@
  *   M64P_VR_SIM_HZ=n                display rate of the simulated runtime (90)
  *   M64P_VR_SIM_THROTTLE=n          it takes a frame every n display periods
  *                                   (1; SteamVR throttles to 2 when an app is
- *                                   late) */
+ *                                   late)
+ *   M64P_VR_SIM_PAD=from-to:input[=value],...
+ *                                   VR controller inputs held from picture
+ *                                   from to picture to: a, b, menu (buttons),
+ *                                   lx, ly, rx, ry (sticks), lt, rt (triggers),
+ *                                   lg, rg (grips); value defaults to 1 */
 
 #include <math.h>
 #include <stdio.h>
@@ -49,6 +54,7 @@
 
 #define VR_SIM_IMAGES 3
 #define VR_SIM_MAX_DUMPS 32
+#define VR_SIM_MAX_PAD 16
 #define VR_GL_RGBA8 0x8058
 
 static struct {
@@ -64,6 +70,12 @@ static struct {
     int64_t period_ns;
     int throttle;
     int64_t slot_ns;            /* when the last frame was given */
+    struct {
+        unsigned int from, to;
+        char input[8];
+        float value;
+    } pad[VR_SIM_MAX_PAD];
+    unsigned int pad_count;
 } l_sim;
 
 static int env_true(const char *name)
@@ -143,6 +155,58 @@ static void vr_sim_locate(void)
     g_vr.frame.display_time = vr_host_time_ns();
 }
 
+static void vr_sim_parse_pad(const char *list)
+{
+    while (list != NULL && *list != '\0' && l_sim.pad_count < VR_SIM_MAX_PAD) {
+        unsigned int from, to;
+        char input[8];
+        float value = 1.0f;
+        int used = 0;
+
+        if (sscanf(list, "%u-%u:%7[a-z]%n", &from, &to, input, &used) < 3 || used == 0)
+            break;
+        list += used;
+        if (*list == '=') {
+            char *end;
+            value = strtof(list + 1, &end);
+            list = end;
+        }
+        l_sim.pad[l_sim.pad_count].from = from;
+        l_sim.pad[l_sim.pad_count].to = to;
+        strcpy(l_sim.pad[l_sim.pad_count].input, input);
+        l_sim.pad[l_sim.pad_count].value = value;
+        l_sim.pad_count++;
+        list = strchr(list, ',');
+        if (list != NULL)
+            list++;
+    }
+}
+
+void vr_sim_hands(struct vr_hands *hands)
+{
+    unsigned int i;
+
+    memset(hands, 0, sizeof(*hands));
+    for (i = 0; i < l_sim.pad_count; ++i) {
+        const char *input = l_sim.pad[i].input;
+        const float value = l_sim.pad[i].value;
+
+        if (l_sim.submits < l_sim.pad[i].from || l_sim.submits > l_sim.pad[i].to)
+            continue;
+        if (strcmp(input, "a") == 0) hands->buttons |= VR_HAND_A;
+        else if (strcmp(input, "b") == 0) hands->buttons |= VR_HAND_B;
+        else if (strcmp(input, "menu") == 0) hands->buttons |= VR_HAND_MENU;
+        else if (strcmp(input, "lx") == 0) hands->stick[0][0] = value;
+        else if (strcmp(input, "ly") == 0) hands->stick[0][1] = value;
+        else if (strcmp(input, "rx") == 0) hands->stick[1][0] = value;
+        else if (strcmp(input, "ry") == 0) hands->stick[1][1] = value;
+        else if (strcmp(input, "lt") == 0) hands->trigger[0] = value;
+        else if (strcmp(input, "rt") == 0) hands->trigger[1] = value;
+        else if (strcmp(input, "lg") == 0) hands->grip[0] = value;
+        else if (strcmp(input, "rg") == 0) hands->grip[1] = value;
+    }
+}
+
 m64p_error vr_sim_init(m64p_vr_swapchain_info *info)
 {
     const char *value;
@@ -182,6 +246,7 @@ m64p_error vr_sim_init(m64p_vr_swapchain_info *info)
     l_sim.period_ns = 1000000000LL / (value != NULL && atoi(value) >= 30 && atoi(value) <= 240 ? atoi(value) : 90);
     value = getenv("M64P_VR_SIM_THROTTLE");
     l_sim.throttle = value != NULL && atoi(value) >= 1 && atoi(value) <= 4 ? atoi(value) : 1;
+    vr_sim_parse_pad(getenv("M64P_VR_SIM_PAD"));
 
     for (eye = 0; eye < 2; ++eye) {
         if (!vr_gl_sim_create_textures(l_sim.texture[eye], VR_SIM_IMAGES, width, height)) {
@@ -208,9 +273,10 @@ m64p_error vr_sim_init(m64p_vr_swapchain_info *info)
     info->is_srgb = 0;
 
     DebugMessage(M64MSG_INFO, "VR: simulated headset, eye images %ux%u, head (%.0f, %.0f, %.0f) deg (%.3f, %.3f, %.3f) m, "
-                 "%.0f Hz, a frame every %d periods%s",
+                 "%.0f Hz, a frame every %d periods%s; %u scripted controller inputs",
                  width, height, l_sim.head[0], l_sim.head[1], l_sim.head[2], l_sim.head[3], l_sim.head[4], l_sim.head[5],
-                 1e9 / (double) l_sim.period_ns, l_sim.throttle, l_sim.dump_count > 0 ? ", dumping pictures" : "");
+                 1e9 / (double) l_sim.period_ns, l_sim.throttle, l_sim.dump_count > 0 ? ", dumping pictures" : "",
+                 l_sim.pad_count);
     return M64ERR_SUCCESS;
 }
 

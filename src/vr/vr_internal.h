@@ -79,6 +79,20 @@ struct vr_xr_functions {
 #if defined(XR_USE_GRAPHICS_API_OPENGL)
     PFN_xrGetOpenGLGraphicsRequirementsKHR GetOpenGLGraphicsRequirementsKHR;
 #endif
+    /* actions (vr_input.c); without them the VR controllers are not used */
+    PFN_xrStringToPath StringToPath;
+    PFN_xrPathToString PathToString;
+    PFN_xrCreateActionSet CreateActionSet;
+    PFN_xrCreateAction CreateAction;
+    PFN_xrSuggestInteractionProfileBindings SuggestInteractionProfileBindings;
+    PFN_xrAttachSessionActionSets AttachSessionActionSets;
+    PFN_xrGetCurrentInteractionProfile GetCurrentInteractionProfile;
+    PFN_xrSyncActions SyncActions;
+    PFN_xrGetActionStateBoolean GetActionStateBoolean;
+    PFN_xrGetActionStateFloat GetActionStateFloat;
+    PFN_xrGetActionStateVector2f GetActionStateVector2f;
+    PFN_xrApplyHapticFeedback ApplyHapticFeedback;
+    PFN_xrStopHapticFeedback StopHapticFeedback;
 };
 
 enum vr_tracking_mode {
@@ -97,6 +111,22 @@ struct vr_config {
     float screen_height;
     float render_scale;
     int recenter_on_start;
+    int controller_port;        /* N64 controller the VR controllers drive, 1 to 4; 0 = none */
+    float controller_rumble;    /* vibration strength of the rumble pak, 0 = off */
+};
+
+/* The VR controllers' inputs; vr_input.c turns them into an N64 controller. */
+enum {
+    VR_HAND_A = 1 << 0,
+    VR_HAND_B = 1 << 1,
+    VR_HAND_MENU = 1 << 2
+};
+
+struct vr_hands {
+    float stick[2][2];          /* [left, right][x, y], -1 to 1, right and up positive */
+    float trigger[2];           /* [left, right], 0 to 1 */
+    float grip[2];
+    unsigned int buttons;       /* VR_HAND_* */
 };
 
 #define VR_MAX_SWAPCHAIN_IMAGES 8
@@ -144,6 +174,7 @@ struct vr_state {
     struct vr_config cfg;
 
     int sim;                    /* simulated headset (vr_sim.c) instead of OpenXR */
+    int have_actions;           /* the runtime gave the action functions */
 };
 
 extern struct vr_state g_vr;
@@ -175,6 +206,14 @@ void vr_sim_end_frame(void);
 m64p_error vr_sim_acquire(int eye, uint64_t *image);
 m64p_error vr_sim_release(int eye);
 m64p_error vr_sim_submit(const m64p_vr_submit *submit);
+void vr_sim_hands(struct vr_hands *hands);
+
+/* vr_input.c */
+void vr_input_session_begin(void);  /* the session (or the simulated one) was created */
+void vr_input_session_end(void);    /* ... is about to be destroyed */
+void vr_input_instance_end(void);   /* the instance is destroyed, its actions with it */
+void vr_input_profile_changed(void);
+void vr_input_idle(void);           /* emulation is paused */
 
 /* vr_session.c */
 int vr_xr_check(XrResult result, const char *what);
