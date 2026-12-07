@@ -28,6 +28,7 @@
 
 #include "main/main.h"
 #include "main/netplay.h"
+#include "vr/vr.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -59,6 +60,7 @@ static m64p_error input_plugin_get_input(void* opaque, uint32_t* input_)
     BUTTONS keys = { 0 };
 
     int pak_change_requested = 0;
+    int vr_controllers = 0;
 
     /* first poll controller */
     if (!netplay_is_init())
@@ -85,8 +87,16 @@ static m64p_error input_plugin_get_input(void* opaque, uint32_t* input_)
         cin_compat->last_pak_type = Controls[cin_compat->control_id].Plugin; //disable pak switching for netplay
     }
 
+    /* the VR controllers, when they play as this controller (src/vr/vr_input.c);
+     * they plug it in even when the plugin found no device for it */
+    if (!netplay_is_init()) {
+        uint32_t value = keys.Value;
+        vr_controllers = vr_controller_merge(cin_compat->control_id, &value);
+        keys.Value = value;
+    }
+
     /* return an error if controller is not plugged */
-    if (!Controls[cin_compat->control_id].Present) {
+    if (!Controls[cin_compat->control_id].Present && !vr_controllers) {
         return M64ERR_SYSTEM_FAIL;
     }
 
@@ -146,6 +156,11 @@ const struct controller_input_backend_interface
 static void input_plugin_rumble_exec(void* opaque, enum rumble_action action)
 {
     int control_id = *(int*)opaque;
+
+    /* the VR controllers vibrate too (src/vr/vr_input.c) */
+    if (control_id >= 0) {
+        vr_controller_rumble(control_id, action == RUMBLE_START);
+    }
 
     if (input.controllerCommand == NULL) {
         return;

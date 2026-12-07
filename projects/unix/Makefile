@@ -701,6 +701,7 @@ ifeq ($(VR), 1)
 SOURCE += \
     $(SRCDIR)/vr/vr_config.c \
     $(SRCDIR)/vr/vr_gl.c \
+    $(SRCDIR)/vr/vr_input.c \
     $(SRCDIR)/vr/vr_session.c \
     $(SRCDIR)/vr/vr_sim.c \
     $(SRCDIR)/vr/vr_views.c

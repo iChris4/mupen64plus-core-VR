@@ -79,6 +79,8 @@ void vr_set_core_defaults(void)
     ConfigSetDefaultFloat(l_VRConfig, "ScreenConvergence", 0.0f, "Depth that appears on the virtual screen plane, in game units; 0 = automatic");
     ConfigSetDefaultInt(l_VRConfig, "FlatMode", 0, "0 = immersive 3D when the frame allows it, 1 = always on the virtual screen, 2 = never fall back to the screen");
     ConfigSetDefaultInt(l_VRConfig, "MirrorEye", 1, "Desktop window mirror: -1 = none, 0 = left eye, 1 = right eye");
+    ConfigSetDefaultInt(l_VRConfig, "ControllerPort", 1, "N64 controller the VR controllers play as, 1 to 4, on top of the input plugin's settings for it; 0 = not used");
+    ConfigSetDefaultFloat(l_VRConfig, "ControllerRumble", 0.8f, "Vibration of the VR controllers when the game runs the rumble pak (chosen in the input plugin), 0 to 1; 0 = off");
 
     if (bSaveConfig)
         ConfigSaveSection("VR");
@@ -104,6 +106,8 @@ void vr_config_load(struct vr_config *cfg)
         cfg->screen_height = 1.5f;
         cfg->render_scale = 1.0f;
         cfg->recenter_on_start = 1;
+        cfg->controller_port = 1;
+        cfg->controller_rumble = 0.8f;
         return;
     }
 
@@ -117,4 +121,8 @@ void vr_config_load(struct vr_config *cfg)
     cfg->screen_height = clampf(ConfigGetParamFloat(l_VRConfig, "ScreenHeight"), 0.1f, 50.0f);
     cfg->render_scale = clampf(ConfigGetParamFloat(l_VRConfig, "RenderScale"), 0.25f, 4.0f);
     cfg->recenter_on_start = ConfigGetParamBool(l_VRConfig, "RecenterOnStart") != 0;
+    cfg->controller_port = ConfigGetParamInt(l_VRConfig, "ControllerPort");
+    if (cfg->controller_port < 0 || cfg->controller_port > 4)
+        cfg->controller_port = 1;
+    cfg->controller_rumble = clampf(ConfigGetParamFloat(l_VRConfig, "ControllerRumble"), 0.0f, 1.0f);
 }

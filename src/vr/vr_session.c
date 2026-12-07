@@ -235,6 +235,24 @@ static int vr_load_instance_functions(XrInstance instance)
         ;
 }
 
+/* Every runtime has them, but the VR controllers are optional (vr_input.c). */
+static int vr_load_action_functions(XrInstance instance)
+{
+    return VR_LOAD(instance, StringToPath)
+        && VR_LOAD(instance, PathToString)
+        && VR_LOAD(instance, CreateActionSet)
+        && VR_LOAD(instance, CreateAction)
+        && VR_LOAD(instance, SuggestInteractionProfileBindings)
+        && VR_LOAD(instance, AttachSessionActionSets)
+        && VR_LOAD(instance, GetCurrentInteractionProfile)
+        && VR_LOAD(instance, SyncActions)
+        && VR_LOAD(instance, GetActionStateBoolean)
+        && VR_LOAD(instance, GetActionStateFloat)
+        && VR_LOAD(instance, GetActionStateVector2f)
+        && VR_LOAD(instance, ApplyHapticFeedback)
+        && VR_LOAD(instance, StopHapticFeedback);
+}
+
 static int vr_create_instance(void)
 {
 #if defined(XR_USE_GRAPHICS_API_OPENGL)
@@ -309,6 +327,9 @@ static int vr_create_instance(void)
         g_vr.instance = XR_NULL_HANDLE;
         return 0;
     }
+    g_vr.have_actions = vr_load_action_functions(g_vr.instance);
+    if (!g_vr.have_actions)
+        DebugMessage(M64MSG_WARNING, "VR: the OpenXR runtime lacks the action functions: no VR controllers");
 
     memset(&instance_properties, 0, sizeof(instance_properties));
     instance_properties.type = XR_TYPE_INSTANCE_PROPERTIES;
@@ -326,6 +347,7 @@ static int vr_create_instance(void)
 
 static void vr_destroy_instance(void)
 {
+    vr_input_instance_end();
     if (g_vr.instance != XR_NULL_HANDLE && g_xr.DestroyInstance != NULL)
         g_xr.DestroyInstance(g_vr.instance);
     g_vr.instance = XR_NULL_HANDLE;
@@ -512,6 +534,7 @@ static void vr_destroy_session(void)
 {
     int eye;
 
+    vr_input_session_end();
     for (eye = 0; eye < 2; ++eye) {
         if (g_vr.swapchain[eye] != XR_NULL_HANDLE)
             g_xr.DestroySwapchain(g_vr.swapchain[eye]);
@@ -597,6 +620,9 @@ static void vr_poll_events(void)
                 g_vr.recenter_requested = 1;  /* the runtime recentred: take the new pose as home */
             break;
         }
+        case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED:
+            vr_input_profile_changed();
+            break;
         case XR_TYPE_EVENT_DATA_EVENTS_LOST:
             DebugMessage(M64MSG_WARNING, "VR: OpenXR events were lost");
             break;
@@ -948,6 +974,9 @@ int vr_pace_ms(double ms)
 
 int vr_idle_frame(void)
 {
+    if (!g_vr.sim && g_vr.session == XR_NULL_HANDLE)
+        return 0;
+    vr_input_idle();
     return vr_pace_ms(10.0);
 }
 
@@ -1002,7 +1031,10 @@ EXPORT m64p_error CALL VR_Init(m64p_vr_gfx_api api, const void *binding, m64p_vr
         g_vr.recenter_requested = 0;
         g_vr.acquired[0] = g_vr.acquired[1] = 0;
         g_vr.released_once[0] = g_vr.released_once[1] = 0;
-        return vr_sim_init(info);
+        if (vr_sim_init(info) != M64ERR_SUCCESS)
+            return M64ERR_SYSTEM_FAIL;
+        vr_input_session_begin();
+        return M64ERR_SUCCESS;
     }
 
     if (!vr_create_instance())
@@ -1025,6 +1057,7 @@ EXPORT m64p_error CALL VR_Init(m64p_vr_gfx_api api, const void *binding, m64p_vr
     info->format = g_vr.sc_format;
     info->is_srgb = (uint32_t) g_vr.sc_srgb;
 
+    vr_input_session_begin();
     vr_poll_events();  /* usually IDLE then READY: the session begins right away */
     return M64ERR_SUCCESS;
 }
@@ -1034,6 +1067,7 @@ EXPORT m64p_error CALL VR_Shutdown(void)
     int i;
 
     if (g_vr.sim) {
+        vr_input_session_end();
         vr_sim_shutdown();
         return M64ERR_SUCCESS;
     }
