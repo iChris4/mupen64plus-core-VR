@@ -182,6 +182,7 @@ extern struct vr_xr_functions g_xr;
 
 /* vr_config.c */
 void vr_config_load(struct vr_config *cfg);
+int vr_config_reload_live(struct vr_config *cfg);
 
 /* vr_views.c */
 void vr_views_reset(void);

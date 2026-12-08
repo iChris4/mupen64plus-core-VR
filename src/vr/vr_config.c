@@ -20,8 +20,10 @@
  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
 /* The [VR] configuration section. The core reads the session and tracking keys;
- * the rendering keys (FlatMode, MirrorEye) are read by the video plugin through
- * the config API, and are defined here so every frontend shows them. */
+ * the rendering keys (ScreenStereo, ScreenDepth, ScreenConvergence, FlatMode)
+ * are read by the video plugin through the config API, and are defined here
+ * so every frontend shows them. Per-game overrides (VR_* keys in the game's
+ * section) are the video plugin's. */
 
 #define M64P_CORE_PROTOTYPES 1
 #include "api/callbacks.h"
@@ -78,7 +80,6 @@ void vr_set_core_defaults(void)
     ConfigSetDefaultFloat(l_VRConfig, "ScreenDepth", 0.6f, "Depth on the virtual screen: parallax at infinity as a fraction of the eye distance (0 = flat, below 1)");
     ConfigSetDefaultFloat(l_VRConfig, "ScreenConvergence", 0.0f, "Depth that appears on the virtual screen plane, in game units; 0 = automatic");
     ConfigSetDefaultInt(l_VRConfig, "FlatMode", 0, "0 = immersive 3D when the frame allows it, 1 = always on the virtual screen, 2 = never fall back to the screen");
-    ConfigSetDefaultInt(l_VRConfig, "MirrorEye", 1, "Desktop window mirror: -1 = none, 0 = left eye, 1 = right eye");
     ConfigSetDefaultInt(l_VRConfig, "ControllerPort", 1, "N64 controller the VR controllers play as, 1 to 4, on top of the input plugin's settings for it; 0 = not used");
     ConfigSetDefaultFloat(l_VRConfig, "ControllerRumble", 0.8f, "Vibration of the VR controllers when the game runs the rumble pak (chosen in the input plugin), 0 to 1; 0 = off");
 
@@ -125,4 +126,32 @@ void vr_config_load(struct vr_config *cfg)
     if (cfg->controller_port < 0 || cfg->controller_port > 4)
         cfg->controller_port = 1;
     cfg->controller_rumble = clampf(ConfigGetParamFloat(l_VRConfig, "ControllerRumble"), 0.0f, 1.0f);
+}
+
+/* The keys that can change while a game runs (the frontend may edit them):
+ * not Enabled, RenderScale (the swapchains), RecenterOnStart or ControllerPort
+ * (the controllers plugged in). Returns whether one changed. */
+int vr_config_reload_live(struct vr_config *cfg)
+{
+    struct vr_config fresh;
+    int changed;
+
+    if (l_VRConfig == NULL)
+        return 0;
+    vr_config_load(&fresh);
+    changed = fresh.tracking_mode != cfg->tracking_mode
+           || fresh.units_per_meter != cfg->units_per_meter
+           || fresh.camera_height != cfg->camera_height
+           || fresh.camera_forward != cfg->camera_forward
+           || fresh.screen_distance != cfg->screen_distance
+           || fresh.screen_height != cfg->screen_height
+           || fresh.controller_rumble != cfg->controller_rumble;
+    cfg->tracking_mode = fresh.tracking_mode;
+    cfg->units_per_meter = fresh.units_per_meter;
+    cfg->camera_height = fresh.camera_height;
+    cfg->camera_forward = fresh.camera_forward;
+    cfg->screen_distance = fresh.screen_distance;
+    cfg->screen_height = fresh.screen_height;
+    cfg->controller_rumble = fresh.controller_rumble;
+    return changed;
 }
