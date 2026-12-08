@@ -76,6 +76,9 @@ static struct {
     int64_t last_end_ns;
 } l_stats;
 
+/* When the [VR] keys that can change while a game runs are read again */
+static int64_t l_next_config_ns = 0;
+
 /* ---------------------------------------------------------------- helpers */
 
 int vr_xr_check(XrResult result, const char *what)
@@ -938,8 +941,24 @@ static int64_t vr_service(int64_t slack_ns)
 
 void vr_frame_tick(int speed_limited)
 {
+    int64_t now;
+
     if (!g_vr.sim && g_vr.session == XR_NULL_HANDLE)
         return;
+    /* The frontend may change settings while the game runs: read them again
+     * once a second. Not while paused (vr_idle_frame), when a frontend's
+     * settings dialog may be writing them. */
+    now = vr_host_time_ns();
+    if (now >= l_next_config_ns) {
+        static const char *const tracking[] = { "6DoF", "3DoF", "no" };
+        l_next_config_ns = now + 1000000000LL;
+        if (vr_config_reload_live(&g_vr.cfg))
+            DebugMessage(M64MSG_INFO, "VR: settings changed: %s tracking, %.4g units/m, camera up %.2f m and forward %.2f m, "
+                         "screen %.2f m tall at %.2f m, rumble %.0f%%",
+                         tracking[g_vr.cfg.tracking_mode], g_vr.cfg.units_per_meter, g_vr.cfg.camera_height,
+                         g_vr.cfg.camera_forward, g_vr.cfg.screen_height, g_vr.cfg.screen_distance,
+                         g_vr.cfg.controller_rumble * 100.0f);
+    }
     l_stats.vis++;
     /* Without the speed limiter (fast forward), only once the frame is due,
      * so that xrWaitFrame does not hold emulation at all */
