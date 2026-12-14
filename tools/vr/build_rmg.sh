@@ -17,7 +17,8 @@ rmg_dir="$repo_dir/ext/RMG"
 build_dir="$rmg_dir/Build/$config"
 
 if [ ! -d "$rmg_dir" ]; then
-    echo "RMG not found in $rmg_dir: clone https://github.com/Rosalie241/RMG.git there first" >&2
+    echo "RMG not found in $rmg_dir: clone the VR branch there first:" >&2
+    echo "  git clone -b openxr-work https://github.com/iChris4/RMG-VR.git ext/RMG" >&2
     exit 1
 fi
 
