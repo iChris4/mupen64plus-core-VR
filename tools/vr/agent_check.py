@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Checks RMG-VR's Agent Server (MCP) against a running RMG. Standard library only.
+
+    python tools/vr/agent_check.py [--port 7364] [--token TOKEN] [--game] [--out DIR]
+
+Without --game: the protocol (both eras, header checks, errors), the security checks and the
+tools that need no game. With --game (a game must run): pause, frame steps, screenshots,
+parallel calls, a call refused while another runs emulation, cancel_tool, and the agent
+savestate "agent-check" (written and loaded). The game is left paused or running as it was.
+--out DIR writes the screenshots there.
+"""
+
+import argparse
+import base64
+import http.client
+import json
+import os
+import sys
+import threading
+import time
+
+MODERN = "2026-07-28"
+LEGACY = "2025-06-18"
+META_VERSION = "io.modelcontextprotocol/protocolVersion"
+
+
+class Client:
+    def __init__(self, port, token):
+        self.port = port
+        self.token = token
+        self.next_id = 1
+        self.lock = threading.Lock()
+
+    def new_id(self):
+        with self.lock:
+            self.next_id += 1
+            return self.next_id
+
+    def request(self, body=None, headers=None, method="POST", path="/mcp", token=True, timeout=120):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        all_headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if token and self.token:
+            all_headers["Authorization"] = "Bearer " + self.token
+        all_headers.update(headers or {})
+        data = json.dumps(body).encode() if isinstance(body, (dict, list)) else (body or b"")
+        connection.request(method, path, body=data, headers=all_headers)
+        response = connection.getresponse()
+        raw = response.read()
+        connection.close()
+        try:
+            payload = json.loads(raw) if raw else None
+        except ValueError:
+            payload = raw.decode(errors="replace")
+        return response.status, payload
+
+    def legacy(self, method, params=None, notification=False, headers=None, **kwargs):
+        body = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            body["params"] = params
+        if not notification:
+            body["id"] = self.new_id()
+        return self.request(body, headers={"MCP-Protocol-Version": LEGACY, **(headers or {})}, **kwargs)
+
+    def modern(self, method, params=None, headers=None, version=MODERN, **kwargs):
+        params = dict(params or {})
+        params["_meta"] = {META_VERSION: version}
+        body = {"jsonrpc": "2.0", "id": self.new_id(), "method": method, "params": params}
+        all_headers = {"MCP-Protocol-Version": version, "Mcp-Method": method}
+        if method == "tools/call":
+            all_headers["Mcp-Name"] = params["name"]
+        all_headers.update(headers or {})
+        return self.request(body, headers=all_headers, **kwargs)
+
+    def call(self, tool, arguments=None, timeout=120):
+        """tools/call (legacy era): (is_error, text, result)."""
+        status, payload = self.legacy("tools/call", {"name": tool, "arguments": arguments or {}}, timeout=timeout)
+        if status != 200 or not isinstance(payload, dict) or "result" not in payload:
+            raise AssertionError(f"{tool}: HTTP {status} {payload}")
+        result = payload["result"]
+        text = "\n".join(block["text"] for block in result.get("content", []) if block.get("type") == "text")
+        return bool(result.get("isError")), text, result
+
+
+class Checks:
+    def __init__(self):
+        self.failed = 0
+        self.passed = 0
+
+    def run(self, name, function):
+        try:
+            detail = function()
+            self.passed += 1
+            print(f"PASS {name}" + (f": {detail}" if detail else ""))
+        except Exception as error:  # report every failure, keep going
+            self.failed += 1
+            print(f"FAIL {name}: {error}")
+
+
+def expect(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def short(text, length=160):
+    text = " ".join(text.split())
+    return text if len(text) <= length else text[: length - 3] + "..."
+
+
+def protocol_checks(client, checks):
+    def legacy_flow():
+        status, payload = client.legacy("initialize", {"protocolVersion": LEGACY, "capabilities": {},
+                                                       "clientInfo": {"name": "agent_check", "version": "1"}})
+        expect(status == 200, f"initialize: HTTP {status}")
+        result = payload["result"]
+        expect(result["protocolVersion"] == LEGACY, f"version {result['protocolVersion']}")
+        expect(result["serverInfo"]["name"] == "rmg-vr", f"server {result['serverInfo']}")
+        expect("RMG" in result.get("instructions", ""), "no instructions")
+        status, _ = client.legacy("notifications/initialized", notification=True)
+        expect(status == 202, f"notifications/initialized: HTTP {status}")
+        status, payload = client.legacy("tools/list")
+        names = [tool["name"] for tool in payload["result"]["tools"]]
+        for name in ("get_status", "read_log", "cancel_tool", "pause", "resume", "advance_frames", "save_state",
+                     "load_state", "list_states", "set_speed", "screenshot", "boot_game", "stop_game",
+                     "restart_game", "reset_game", "quit_rmg"):
+            expect(name in names, f"tools/list lacks {name}")
+        return f"server {result['serverInfo']['version']}, {len(names)} tools"
+
+    def modern_discover():
+        status, payload = client.modern("server/discover")
+        expect(status == 200, f"HTTP {status} {payload}")
+        result = payload["result"]
+        expect(MODERN in result["supportedVersions"], f"versions {result['supportedVersions']}")
+        expect(result.get("resultType") == "complete", "no resultType")
+        status, payload = client.modern("tools/call", {"name": "get_status", "arguments": {}})
+        expect(status == 200 and "result" in payload, f"tools/call: HTTP {status} {payload}")
+        return f"versions {result['supportedVersions']}"
+
+    def header_mismatch():
+        status, payload = client.modern("server/discover", headers={"Mcp-Method": "tools/list"})
+        expect(status == 400 and payload["error"]["code"] == -32020, f"Mcp-Method: HTTP {status} {payload}")
+        status, payload = client.modern("tools/call", {"name": "get_status", "arguments": {}},
+                                        headers={"Mcp-Name": "read_log"})
+        expect(status == 400 and payload["error"]["code"] == -32020, f"Mcp-Name: HTTP {status} {payload}")
+
+    def unsupported_version():
+        status, payload = client.modern("server/discover", version="2099-01-01")
+        expect(status == 400 and payload["error"]["code"] == -32022, f"HTTP {status} {payload}")
+        expect("supported" in payload["error"].get("data", {}), "no data.supported")
+
+    def unknown_method():
+        status, payload = client.modern("no/such/method")
+        expect(status == 404 and payload["error"]["code"] == -32601, f"HTTP {status} {payload}")
+
+    def wrong_path_and_method():
+        status, _ = client.request({}, path="/other")
+        expect(status == 404, f"other path: HTTP {status}")
+        status, _ = client.request(None, method="GET")
+        expect(status == 405, f"GET: HTTP {status}")
+
+    def foreign_origin_and_host():
+        status, _ = client.legacy("ping", headers={"Origin": "https://example.com"})
+        expect(status == 403, f"Origin: HTTP {status}")
+        status, _ = client.legacy("ping", headers={"Origin": "http://localhost:3000"})
+        expect(status == 200, f"loopback Origin: HTTP {status}")
+        status, _ = client.legacy("ping", headers={"Host": "example.com"})
+        expect(status == 403, f"Host: HTTP {status}")
+
+    def token():
+        status, _ = client.legacy("ping", token=False)
+        if client.token:
+            expect(status == 401, f"no token: HTTP {status}")
+            status, _ = client.legacy("ping")
+            expect(status == 200, f"token: HTTP {status}")
+            return "token required"
+        expect(status == 200, f"HTTP {status}")
+        return "no token set in RMG (pass --token to check one)"
+
+    def unknown_argument():
+        error, text, _ = client.call("get_status", {"bogus": 1})
+        expect(not error and "ignored unknown argument(s): bogus" in text, short(text))
+
+    def status_and_log():
+        error, text, result = client.call("get_status")
+        expect(not error, short(text))
+        expect("structuredContent" in result, "no structuredContent")
+        error, log, _ = client.call("read_log", {"regex": r"\[Agent\]", "max_lines": 5})
+        expect(not error and "[Agent]" in log, short(log))
+        return short(text.splitlines()[0])
+
+    def parallel_anytime():
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(client.call("get_status"))) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        expect(len(results) == 4 and not any(error for error, _, _ in results), "a parallel get_status failed")
+
+    for name, function in (("legacy initialize, tools/list", legacy_flow),
+                           ("modern server/discover, tools/call", modern_discover),
+                           ("header mismatch -32020", header_mismatch),
+                           ("unsupported version -32022", unsupported_version),
+                           ("unknown method 404", unknown_method),
+                           ("wrong path 404, GET 405", wrong_path_and_method),
+                           ("foreign Origin and Host 403", foreign_origin_and_host),
+                           ("bearer token", token),
+                           ("unknown argument note", unknown_argument),
+                           ("get_status, read_log", status_and_log),
+                           ("parallel anytime calls", parallel_anytime)):
+        checks.run(name, function)
+
+
+def save_png(out_dir, name, result):
+    images = [block for block in result.get("content", []) if block.get("type") == "image"]
+    expect(images and images[0].get("mimeType") == "image/png", "no PNG image")
+    data = base64.b64decode(images[0]["data"])
+    expect(data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG")
+    width = int.from_bytes(data[16:20], "big")
+    height = int.from_bytes(data[20:24], "big")
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, name), "wb") as file:
+            file.write(data)
+    return width, height
+
+
+def game_checks(client, checks, out_dir):
+    error, text, result = client.call("get_status")
+    structured = result.get("structuredContent", {})
+    if not structured.get("running"):
+        print("SKIP game checks: no game is running")
+        return
+    was_paused = structured.get("paused")
+
+    def screenshot_running():
+        if was_paused:
+            client.call("resume")
+        error, text, result = client.call("screenshot", {"max_width": 640})
+        expect(not error, short(text))
+        width, height = save_png(out_dir, "running.png", result)
+        expect(width <= 640, f"width {width}")
+        return f"{width}x{height}"
+
+    def pause_and_step():
+        error, text, _ = client.call("pause")
+        expect(not error and "paused" in text, short(text))
+        frames_before = client.call("get_status")[2]["structuredContent"]["frames"]
+        error, text, _ = client.call("advance_frames", {"frames": 3})
+        expect(not error and "Advanced 3 frame(s)" in text, short(text))
+        status = client.call("get_status")[2]["structuredContent"]
+        expect(status["paused"], "not paused after the steps")
+        expect(status["frames"] >= frames_before + 3, f"frames {frames_before} -> {status['frames']}")
+        return f"frames {frames_before} -> {status['frames']}"
+
+    def screenshot_paused():
+        error, text, result = client.call("screenshot", {"max_width": 320})
+        expect(not error, short(text))
+        first = save_png(out_dir, "paused-1.png", result)
+        error, text, result = client.call("screenshot", {"max_width": 320})
+        second = save_png(out_dir, "paused-2.png", result)
+        expect(first == second, f"sizes {first} {second}")
+        return f"{first[0]}x{first[1]}"
+
+    def parallel_gated():
+        results = []
+        calls = [("list_states", {}), ("pause", {}), ("list_states", {})]
+        threads = [threading.Thread(target=lambda c=c: results.append(client.call(*c))) for c in calls]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        expect(len(results) == 3 and not any(error for error, _, _ in results),
+               "; ".join(short(text) for error, text, _ in results if error))
+
+    def refused_then_cancelled():
+        outcome = {}
+
+        def long_call():
+            start = time.monotonic()
+            outcome["result"] = client.call("advance_frames", {"frames": 600})
+            outcome["seconds"] = time.monotonic() - start
+
+        thread = threading.Thread(target=long_call)
+        thread.start()
+        time.sleep(0.7)
+        error, text, _ = client.call("pause")
+        expect(error and "advance_frames" in text, f"pause during advance_frames: {short(text)}")
+        status = client.call("get_status")[2]["structuredContent"]
+        expect(status.get("running_call", {}).get("tool") == "advance_frames", f"running_call {status}")
+        cancel_time = time.monotonic()
+        error, text, _ = client.call("cancel_tool")
+        expect(not error and "advance_frames" in text, short(text))
+        thread.join(15)
+        expect(not thread.is_alive(), "advance_frames did not end after cancel_tool")
+        error, text, _ = outcome["result"]
+        expect("cancelled" in text, short(text))
+        return f"ended {time.monotonic() - cancel_time:.2f} s after cancel_tool; {short(text, 90)}"
+
+    def savestates():
+        error, text, _ = client.call("save_state", {"label": "agent-check"})
+        expect(not error and "Saved" in text, short(text))
+        error, text, _ = client.call("list_states")
+        expect("agent-check" in text, short(text))
+        error, text, _ = client.call("load_state", {"label": "agent-check"})
+        expect(not error and "Loaded" in text, short(text))
+        status = client.call("get_status")[2]["structuredContent"]
+        expect(status["paused"], "not paused after the load")
+        error, text, _ = client.call("save_state", {"slot": 1})
+        expect(error and "belongs to the user" in text, f"user slot: {short(text)}")
+        return "saved, listed, loaded; user slot refused"
+
+    def restore():
+        if not was_paused:
+            error, text, _ = client.call("resume")
+            expect(not error, short(text))
+        return "left " + ("paused" if was_paused else "running")
+
+    for name, function in (("screenshot while running", screenshot_running),
+                           ("pause, advance_frames", pause_and_step),
+                           ("screenshots while paused", screenshot_paused),
+                           ("parallel gated calls", parallel_gated),
+                           ("refusal during advance_frames, cancel_tool", refused_then_cancelled),
+                           ("agent savestate", savestates),
+                           ("restore the pause state", restore)):
+        checks.run(name, function)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--port", type=int, default=7364)
+    parser.add_argument("--token", default="")
+    parser.add_argument("--game", action="store_true", help="also run the checks that need a running game")
+    parser.add_argument("--out", default="", help="directory for the screenshots")
+    args = parser.parse_args()
+
+    client = Client(args.port, args.token)
+    checks = Checks()
+    try:
+        status, _ = client.legacy("ping", timeout=5)
+    except OSError as error:
+        print(f"No server on 127.0.0.1:{args.port} ({error}). Turn it on in RMG: Settings > VR > Agent Server.")
+        return 2
+    if status == 401:
+        print("The server wants a token (Settings > VR > Agent Server > Token): pass it with --token.")
+        return 2
+    protocol_checks(client, checks)
+    if args.game:
+        game_checks(client, checks, args.out)
+    print(f"{checks.passed} passed, {checks.failed} failed")
+    return 1 if checks.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

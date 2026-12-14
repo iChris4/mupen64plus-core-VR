@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "rmg-vr": {
+      "type": "http",
+      "url": "http://127.0.0.1:7364/mcp",
+      "timeout": 600000
+    }
+  }
+}
