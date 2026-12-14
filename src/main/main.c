@@ -41,6 +41,7 @@
 #include <string.h>
 
 #define M64P_CORE_PROTOTYPES 1
+#include "agent/agent.h"
 #include "api/callbacks.h"
 #include "api/config.h"
 #include "api/debugger.h"
@@ -924,6 +925,9 @@ static void video_plugin_render_callback(int bScreenRedrawn)
     int bOSD = ConfigGetParamBool(g_CoreConfig, "OnScreenDisplay");
 #endif /* M64P_OSD */
 
+    // the agent server's screenshots, without the OSD
+    agent_before_swap();
+
     // if the flag is set to take a screenshot, then grab it now
     if (l_TakeScreenshot != 0)
     {
@@ -957,6 +961,7 @@ void new_frame(void)
 {
     if (g_FrameCallback != NULL)
         (*g_FrameCallback)(l_CurrentFrame);
+    agent_new_frame();
 
     /* advance the current frame */
     l_CurrentFrame++;
@@ -1068,6 +1073,7 @@ static void pause_loop(void)
             if (!vr_idle_frame())
                 SDL_Delay(10);
             main_check_inputs();
+            agent_paused();
         }
     }
 }
@@ -1085,6 +1091,7 @@ void new_vi(void)
     apply_speed_limiter();
     vr_frame_tick(l_MainSpeedLimit);
     main_check_inputs();
+    agent_vi();
 
     pause_loop();
 

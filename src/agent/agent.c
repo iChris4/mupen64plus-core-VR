@@ -1,0 +1,147 @@
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
+ *   Mupen64plus-core - agent/agent.c                                      *
+ *   Mupen64Plus homepage: https://mupen64plus.org/                        *
+ *   Copyright (C) 2026 iChris4                                            *
+ *                                                                         *
+ *   This program is free software; you can redistribute it and/or modify  *
+ *   it under the terms of the GNU General Public License as published by  *
+ *   the Free Software Foundation; either version 2 of the License, or     *
+ *   (at your option) any later version.                                   *
+ *                                                                         *
+ *   This program is distributed in the hope that it will be useful,       *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+ *   GNU General Public License for more details.                          *
+ *                                                                         *
+ *   You should have received a copy of the GNU General Public License     *
+ *   along with this program; if not, write to the                         *
+ *   Free Software Foundation, Inc.,                                       *
+ *   51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.          *
+ * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+
+#define M64P_CORE_PROTOTYPES 1
+#ifdef USE_SDL3
+#include <SDL3/SDL.h>
+typedef SDL_Mutex agent_mutex;
+#else
+#include <SDL.h>
+typedef SDL_mutex agent_mutex;
+#endif
+
+#include "api/m64p_agent.h"
+#include "api/m64p_types.h"
+#include "main/main.h"
+#include "plugin/plugin.h"
+
+#include "agent.h"
+
+/* The frontend sets the tick from its own threads: the callback and its
+ * context change together under the lock, and the emulation thread calls
+ * the callback under it, so a removed tick is never called afterwards. */
+static agent_mutex *l_tick_lock = NULL;
+static m64p_agent_tick l_tick = NULL;
+static void *l_tick_context = NULL;
+/* The point of the tick running now (emulation thread), -1 outside one. */
+static int l_point = -1;
+
+/* Written on the emulation thread, read from any thread. */
+static agent_mutex *l_count_lock = NULL;
+static uint64_t l_vis = 0;
+static uint64_t l_frames = 0;
+
+/* The first Agent_SetTick happens before emulation starts, on the
+ * frontend's thread; the locks are made then. */
+static int make_locks(void)
+{
+    if (l_tick_lock == NULL)
+        l_tick_lock = SDL_CreateMutex();
+    if (l_count_lock == NULL)
+        l_count_lock = SDL_CreateMutex();
+    return l_tick_lock != NULL && l_count_lock != NULL;
+}
+
+static void count(uint64_t *counter)
+{
+    if (l_count_lock == NULL)
+        return;
+    SDL_LockMutex(l_count_lock);
+    ++*counter;
+    SDL_UnlockMutex(l_count_lock);
+}
+
+static void run_tick(int point)
+{
+    if (l_tick_lock == NULL)
+        return;
+    SDL_LockMutex(l_tick_lock);
+    if (l_tick != NULL)
+    {
+        l_point = point;
+        l_tick(l_tick_context, point);
+        l_point = -1;
+    }
+    SDL_UnlockMutex(l_tick_lock);
+}
+
+void agent_vi(void)
+{
+    count(&l_vis);
+    run_tick(M64P_AGENT_AFTER_VI);
+}
+
+void agent_paused(void)
+{
+    run_tick(M64P_AGENT_PAUSED);
+}
+
+void agent_before_swap(void)
+{
+    run_tick(M64P_AGENT_BEFORE_SWAP);
+}
+
+void agent_new_frame(void)
+{
+    count(&l_frames);
+}
+
+EXPORT m64p_error CALL Agent_SetTick(m64p_agent_tick tick, void *context)
+{
+    if (!make_locks())
+        return M64ERR_NO_MEMORY;
+    SDL_LockMutex(l_tick_lock);
+    l_tick = tick;
+    l_tick_context = tick != NULL ? context : NULL;
+    SDL_UnlockMutex(l_tick_lock);
+    return M64ERR_SUCCESS;
+}
+
+EXPORT m64p_error CALL Agent_GetCounters(m64p_agent_counters *counters)
+{
+    if (counters == NULL || counters->size < sizeof(m64p_agent_counters))
+        return M64ERR_INPUT_ASSERT;
+    if (l_count_lock == NULL)
+    {
+        counters->vis = 0;
+        counters->frames = 0;
+        return M64ERR_SUCCESS;
+    }
+    SDL_LockMutex(l_count_lock);
+    counters->vis = l_vis;
+    counters->frames = l_frames;
+    SDL_UnlockMutex(l_count_lock);
+    return M64ERR_SUCCESS;
+}
+
+EXPORT m64p_error CALL Agent_ReadScreen(void *pixels, int *width, int *height)
+{
+    if (!g_EmulatorRunning)
+        return M64ERR_INVALID_STATE;
+    if (width == NULL || height == NULL)
+        return M64ERR_INPUT_ASSERT;
+    if (gfx.readScreen == NULL)
+        return M64ERR_UNSUPPORTED;
+    /* Before the swap the new picture is in the back buffer; afterwards it
+     * is on screen, in the front buffer. */
+    gfx.readScreen(pixels, width, height, l_point == M64P_AGENT_BEFORE_SWAP ? 0 : 1);
+    return M64ERR_SUCCESS;
+}

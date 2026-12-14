@@ -640,6 +640,7 @@ SOURCE = \
     $(SRCDIR)/device/rcp/si/si_controller.c \
     $(SRCDIR)/device/rcp/vi/vi_controller.c \
     $(SRCDIR)/device/rdram/rdram.c \
+    $(SRCDIR)/agent/agent.c \
     $(SRCDIR)/main/main.c \
     $(SRCDIR)/main/util.c \
     $(SRCDIR)/main/cheat.c \
