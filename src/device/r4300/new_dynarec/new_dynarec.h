@@ -94,6 +94,10 @@ extern unsigned int using_tlb;
 
 void invalidate_cached_code_new_dynarec(struct r4300_core* r4300, uint32_t address, size_t size);
 void new_dynarec_init(void);
+/* After new_dynarec_init: the game goes on at pc after another emulator ran
+ * it (the TLB pages are mapped again). Only the x86-64 new_dyna_start begins
+ * at the pc; the others always begin at the boot code. */
+void new_dynarec_resume_at(uint32_t pc);
 void new_dyna_start(void);
 void new_dynarec_cleanup(void);
 

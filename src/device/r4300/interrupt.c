@@ -670,6 +670,9 @@ void gen_interrupt(struct r4300_core* r4300)
             savestates_save();
             return;
         }
+
+        /* a change of CPU emulator (the agent's debugger) */
+        r4300_emumode_switch_point(r4300);
     }
 }
 

@@ -53,18 +53,77 @@ enum
     BP_CHECK_WRITE = 0x2,
 };
 
+/* The bytes [offset, offset + size) of a word, as a number. */
+static uint32_t word_bytes(uint32_t word, unsigned int offset, unsigned int size)
+{
+    if (size >= 4)
+        return word;
+    return (word >> (8 * (4 - offset - size))) & ((UINT32_C(1) << (8 * size)) - 1);
+}
+
+/* The bytes of the word that the instruction at pc reads: the handlers
+ * read whole words, so a byte or halfword load is found from the
+ * instruction (its base register isn't written yet). */
+static void read_access(struct r4300_core* r4300, uint32_t pc, unsigned int* offset, unsigned int* size)
+{
+    uint32_t op, vaddr;
+
+    *offset = 0;
+    *size = 4;
+    if ((pc & UINT32_C(0xc0000000)) != UINT32_C(0x80000000)) {
+        /* through the TLB, without its exceptions */
+        uint32_t lut = r4300->cp0.tlb.LUT_r[pc >> 12];
+        if (lut == 0)
+            return;
+        pc = (lut & UINT32_C(0xfffff000)) | (pc & UINT32_C(0xfff));
+    }
+    op = *mem_base_u32(r4300->mem->base, pc & UINT32_C(0x1ffffffc));
+
+    switch (op >> 26)
+    {
+    case 0x20: case 0x24: *size = 1; break; /* LB, LBU */
+    case 0x21: case 0x25: *size = 2; break; /* LH, LHU */
+    default: return;
+    }
+    vaddr = (uint32_t) r4300_regs(r4300)[(op >> 21) & 0x1f] + (uint32_t)(int16_t)(op & 0xffff);
+    *offset = vaddr & (4 - *size);
+}
+
+/* The bytes a write changes, from its mask. */
+static void write_access(uint32_t mask, unsigned int* offset, unsigned int* size)
+{
+    unsigned int first = 0, last = 3;
+
+    if (mask == 0) {
+        *offset = 0;
+        *size = 0;
+        return;
+    }
+    while (!(mask & (UINT32_C(0xff) << (24 - 8 * first))))
+        ++first;
+    while (!(mask & (UINT32_C(0xff) << (24 - 8 * last))))
+        --last;
+    *offset = first;
+    *size = last - first + 1;
+}
+
 void read_with_bp_checks(void* opaque, uint32_t address, uint32_t* value)
 {
     struct r4300_core* r4300 = (struct r4300_core*)opaque;
     uint16_t region = address >> 16;
 
-    /* only check bp if active */
-    if (r4300->mem->bp_checks[region] & BP_CHECK_READ) {
-        check_breakpoints_on_mem_access(*r4300_pc(r4300)-0x4, address, 4,
-                M64P_BKP_FLAG_ENABLED | M64P_BKP_FLAG_READ);
-    }
-
     mem_read32(&r4300->mem->saved_handlers[region], address, value);
+
+    /* only check bp if active; after the read, for its value (the
+     * instruction hasn't written its register yet) */
+    if (r4300->mem->bp_checks[region] & BP_CHECK_READ) {
+        const uint32_t pc = *r4300_pc(r4300) - 0x4;
+        unsigned int offset, size;
+
+        read_access(r4300, pc, &offset, &size);
+        check_breakpoints_on_mem_access(pc, address + offset, size,
+                M64P_BKP_FLAG_ENABLED | M64P_BKP_FLAG_READ, word_bytes(*value, offset, size));
+    }
 }
 
 void write_with_bp_checks(void* opaque, uint32_t address, uint32_t value, uint32_t mask)
@@ -74,8 +133,13 @@ void write_with_bp_checks(void* opaque, uint32_t address, uint32_t value, uint32
 
     /* only check bp if active */
     if (r4300->mem->bp_checks[region] & BP_CHECK_WRITE) {
-        check_breakpoints_on_mem_access(*r4300_pc(r4300)-0x4, address, 4,
-                M64P_BKP_FLAG_ENABLED | M64P_BKP_FLAG_WRITE);
+        unsigned int offset, size;
+
+        write_access(mask, &offset, &size);
+        if (size != 0) {
+            check_breakpoints_on_mem_access(*r4300_pc(r4300) - 0x4, address + offset, size,
+                    M64P_BKP_FLAG_ENABLED | M64P_BKP_FLAG_WRITE, word_bytes(value, offset, size));
+        }
     }
 
     mem_write32(&r4300->mem->saved_handlers[region], address, value, mask);

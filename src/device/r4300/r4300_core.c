@@ -36,6 +36,7 @@
 #endif
 #include "main/main.h"
 
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -124,38 +125,58 @@ void poweron_r4300(struct r4300_core* r4300)
 }
 
 
-void run_r4300(struct r4300_core* r4300)
+static const char* emumode_name(unsigned int emumode)
 {
-#ifdef OSAL_SSE
-    //Save FTZ/DAZ mode
-    unsigned int daz = _MM_GET_DENORMALS_ZERO_MODE();
-    unsigned int ftz = _MM_GET_FLUSH_ZERO_MODE();
-    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_OFF);
-#endif
+    switch (emumode)
+    {
+    case EMUMODE_PURE_INTERPRETER: return "Pure Interpreter";
+    case EMUMODE_INTERPRETER: return "Cached Interpreter";
+    default: return "Dynamic Recompiler";
+    }
+}
 
-    *r4300_stop(r4300) = 0;
-    g_rom_pause = 0;
+/* Where the emulator stopped for a change of emulator, with the count brought
+ * up to there (call it before the emulator frees its blocks). */
+static uint32_t switch_pc(struct r4300_core* r4300)
+{
+    cp0_update_count(r4300);
+    return *r4300_pc(r4300);
+}
 
-    /* clear instruction counters */
-#if defined(COUNT_INSTR)
-    memset(instr_count, 0, 131*sizeof(instr_count[0]));
-#endif
+/* Runs the game in r4300->emumode until it stops, from the boot code, or from
+ * *resume after a change of emulator. Returns where it stopped for a change. */
+static uint32_t run_emulator(struct r4300_core* r4300, const uint32_t* resume)
+{
+    uint32_t stopped = 0;
+
+    if (resume != NULL)
+        DebugMessage(M64MSG_INFO, "R4300 emulator: going on with the %s at %08" PRIX32, emumode_name(r4300->emumode), *resume);
 
     if (r4300->emumode == EMUMODE_PURE_INTERPRETER)
     {
-        DebugMessage(M64MSG_INFO, "Starting R4300 emulator: Pure Interpreter");
+        if (resume == NULL)
+            DebugMessage(M64MSG_INFO, "Starting R4300 emulator: Pure Interpreter");
         r4300->emumode = EMUMODE_PURE_INTERPRETER;
-        run_pure_interpreter(r4300);
+        run_pure_interpreter(r4300, resume != NULL ? *resume : r4300->start_address);
+        if (r4300->emumode_switch)
+            stopped = switch_pc(r4300);
     }
 #if defined(DYNAREC)
     else if (r4300->emumode >= 2)
     {
-        DebugMessage(M64MSG_INFO, "Starting R4300 emulator: Dynamic Recompiler");
+        if (resume == NULL)
+            DebugMessage(M64MSG_INFO, "Starting R4300 emulator: Dynamic Recompiler");
         r4300->emumode = EMUMODE_DYNAREC;
         init_blocks(&r4300->cached_interp);
 #ifdef NEW_DYNAREC
         new_dynarec_init();
+        if (resume != NULL)
+            new_dynarec_resume_at(*resume);
+        else
+            r4300->new_dynarec_hot_state.pcaddr = UINT32_C(0xa4000040);
         new_dyna_start();
+        if (r4300->emumode_switch)
+            stopped = switch_pc(r4300);
         new_dynarec_cleanup();
 #else
         r4300->cached_interp.fin_block = dynarec_fin_block;
@@ -177,7 +198,8 @@ void run_r4300(struct r4300_core* r4300)
 #endif
     else /* if (r4300->emumode == EMUMODE_INTERPRETER) */
     {
-        DebugMessage(M64MSG_INFO, "Starting R4300 emulator: Cached Interpreter");
+        if (resume == NULL)
+            DebugMessage(M64MSG_INFO, "Starting R4300 emulator: Cached Interpreter");
         r4300->emumode = EMUMODE_INTERPRETER;
         r4300->cached_interp.fin_block = cached_interp_FIN_BLOCK;
         r4300->cached_interp.not_compiled = cached_interp_NOTCOMPILED;
@@ -187,18 +209,65 @@ void run_r4300(struct r4300_core* r4300)
         r4300->cached_interp.recompile_block = cached_interp_recompile_block;
 
         init_blocks(&r4300->cached_interp);
-        cached_interpreter_jump_to(r4300, r4300->start_address);
+        cached_interpreter_jump_to(r4300, resume != NULL ? *resume : r4300->start_address);
 
         /* Prevent segfault on failed cached_interpreter_jump_to */
         if (!r4300->cached_interp.actual->block) {
-            return;
+            r4300->emumode_switch = 0;
+            return 0;
         }
 
         r4300->cp0.last_addr = *r4300_pc(r4300);
 
         run_cached_interpreter(r4300);
+        if (r4300->emumode_switch)
+            stopped = switch_pc(r4300);
 
         free_blocks(&r4300->cached_interp);
+    }
+    return stopped;
+}
+
+void run_r4300(struct r4300_core* r4300)
+{
+    uint32_t resume;
+    int resuming = 0;
+
+#ifdef OSAL_SSE
+    //Save FTZ/DAZ mode
+    unsigned int daz = _MM_GET_DENORMALS_ZERO_MODE();
+    unsigned int ftz = _MM_GET_FLUSH_ZERO_MODE();
+    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_OFF);
+#endif
+
+    *r4300_stop(r4300) = 0;
+    g_rom_pause = 0;
+    r4300->emumode_request = -1;
+    r4300->emumode_switch = 0;
+    r4300->stop_requested = 0;
+
+    /* clear instruction counters */
+#if defined(COUNT_INSTR)
+    memset(instr_count, 0, 131*sizeof(instr_count[0]));
+#endif
+
+    for (;;)
+    {
+        resume = run_emulator(r4300, resuming ? &resume : NULL);
+        if (!r4300->emumode_switch || r4300->stop_requested)
+            break;
+
+        /* go on with the requested emulator where this one stopped */
+        r4300->emumode = (unsigned int) (r4300->emumode_switch - 1);
+        r4300->emumode_switch = 0;
+        r4300->cp0.last_addr = resume;
+        r4300->delay_slot = 0;
+        r4300->skip_jump = 0;
+        resuming = 1;
+        *r4300_stop(r4300) = 0;
+        /* a stop asked meanwhile */
+        if (r4300->stop_requested)
+            *r4300_stop(r4300) = 1;
     }
 
     DebugMessage(M64MSG_INFO, "R4300 emulator finished.");
@@ -213,6 +282,43 @@ void run_r4300(struct r4300_core* r4300)
     _MM_SET_DENORMALS_ZERO_MODE(daz);
     _MM_SET_FLUSH_ZERO_MODE(ftz);
 #endif
+}
+
+int r4300_can_switch_emumode(unsigned int emumode)
+{
+    if (emumode == EMUMODE_DYNAREC)
+    {
+        /* only the x86-64 new dynarec can start elsewhere than the boot code */
+#if defined(NEW_DYNAREC) && (defined(__x86_64__) || defined(_M_X64))
+        return 1;
+#else
+        return 0;
+#endif
+    }
+    return emumode == EMUMODE_PURE_INTERPRETER || emumode == EMUMODE_INTERPRETER;
+}
+
+void r4300_request_emumode(struct r4300_core* r4300, int emumode)
+{
+    r4300->emumode_request = emumode;
+}
+
+void r4300_emumode_switch_point(struct r4300_core* r4300)
+{
+    const int request = r4300->emumode_request;
+
+    if (request < 0)
+        return;
+    if ((unsigned int) request == r4300->emumode)
+    {
+        r4300->emumode_request = -1;
+        return;
+    }
+    /* not while a jump is pending (an interrupt taken in a delay slot) */
+    if (r4300->skip_jump || r4300->delay_slot)
+        return;
+    r4300->emumode_switch = request + 1;
+    *r4300_stop(r4300) = 1;
 }
 
 int64_t* r4300_regs(struct r4300_core* r4300)
@@ -456,6 +562,11 @@ void generic_jump_to(struct r4300_core* r4300, uint32_t address)
 /* XXX: not really a good interface but it gets the job done... */
 void savestates_load_set_pc(struct r4300_core* r4300, uint32_t pc)
 {
-    generic_jump_to(r4300, pc);
+    /* The code compiled before the load is stale: invalidate it before jumping, or the cached
+     * interpreter keeps running the old block when the PC is in a page it had already compiled.
+     * A jump pending from an interrupt taken in a delay slot belongs to the old state too (and
+     * makes the cached interpreter ignore the jump). */
     invalidate_r4300_cached_code(r4300, 0, 0);
+    r4300->skip_jump = 0;
+    generic_jump_to(r4300, pc);
 }

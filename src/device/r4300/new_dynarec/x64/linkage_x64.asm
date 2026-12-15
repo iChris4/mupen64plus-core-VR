@@ -261,10 +261,10 @@ new_dyna_start:
     push r15
     push rbp
     add     rsp,    -56
-    mov     ARG1_REG,    0a4000040h
-    call    new_recompile_block
+    ;start at pcaddr: the boot code (0xa4000040), or where another emulator stopped
+    mov     ARG1_REG,    DWORD [rel g_dev_r4300_new_dynarec_hot_state_pcaddr]
+    call    get_addr_ht
     mov     CCREG,    DWORD [rel g_dev_r4300_new_dynarec_hot_state_cycle_count]
-    mov     rax,    QWORD[rel base_addr]
     jmp     rax
 
 invalidate_block_eax:

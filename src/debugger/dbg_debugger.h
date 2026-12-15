@@ -39,5 +39,24 @@ void update_debugger(uint32_t pc);
 void destroy_debugger(void);
 void debugger_step(void);
 
+/* The agent's debugger (agent/agent_debug.c). */
+
+/* A return breakpoint waits for the end of its delay slot. */
+extern int g_dbg_return_pending;
+/* The call profile is on: the interpreter reports each call it makes. */
+extern int g_dbg_profiling;
+void dbg_profile_call(uint32_t site, uint32_t target);
+
+/* Turns the debugger on without a frontend, the game running; 0 when it
+ * can't. */
+int dbg_agent_start(void);
+/* Turns off what dbg_agent_start turned on; a stopped game goes on. */
+void dbg_agent_stop(void);
+/* A stopped game goes on: until a breakpoint (steps 0) or for `steps`
+ * instructions. */
+void dbg_continue(int steps);
+/* Stops the game before its next instruction. */
+void dbg_break(void);
+
 #endif /* __DBG_DEBUGGER_H__ */
 

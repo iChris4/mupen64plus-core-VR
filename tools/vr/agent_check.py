@@ -17,7 +17,13 @@ controller input (press_input moves the game: load a savestate afterwards). With
 (implies --game): RDRAM reads (osMemSize at 80000318, through KSEG0, KSEG1 and physical
 addresses), writes, dumps, a pointer path, watch_memory, cheat_search, a temporary code and
 test_memory_write. They write only libultra's NMI buffer (80000358), while paused or through
-codes that put it back, and test_memory_write loads "agent-check" again. --out DIR writes the
+codes that put it back, and test_memory_write loads "agent-check" again. With --debug (implies
+--game; RMG-VR's core is built with the debugger): profile_functions, disassemble and
+trace_function on a function the game calls every frame, a breakpoint there (registers, steps,
+call stack, savestates refused, a stop after its return), a watchpoint and trace_memory on a
+counter the game writes every frame (found with cheat_search), break_now, test_patches with the
+function unchanged and with an infinite loop (each run loads "agent-check"; nothing stays), and
+measure_frame_rate; the CPU emulator is back to the game's at the end. --out DIR writes the
 screenshots there.
 """
 
@@ -608,6 +614,167 @@ def memory_checks(client, checks, out_dir):
         checks.run(name, function)
 
 
+def debug_checks(client, checks):
+    error, text, result = client.call("get_status")
+    structured = structured_of(result)
+    if not structured.get("running"):
+        print("SKIP debugger checks: no game is running")
+        return
+    was_paused = structured.get("paused")
+    game_cpu = structured.get("cpu_emulator")
+    state = {}
+
+    def call(tool, arguments=None, timeout=120):
+        error, text, result = client.call(tool, arguments, timeout=timeout)
+        expect(not error, f"{tool}: {short(text, 300)}")
+        return text, structured_of(result)
+
+    def cpu():
+        return call("get_status")[1].get("cpu_emulator")
+
+    def profile():
+        call("resume")
+        text, result = call("profile_functions", {"vis": 30, "top": 20}, timeout=180)
+        functions = result.get("functions", [])
+        expect(functions, short(text))
+        good = [f for f in functions if f.get("returns", 0) >= 1 and f.get("instructions", 0) >= 8]
+        expect(good, "no function with a return and 8 instructions or more")
+        state["target"] = good[0]["target"]
+        expect(cpu() == game_cpu, "the CPU emulator did not go back after the profile")
+        return f"{len(functions)} functions; target {state['target']} ({good[0]['calls'] / result['vis']:.1f} calls per VI)"
+
+    def disassemble():
+        text, result = call("disassemble", {"address": state["target"], "whole_function": True})
+        expect(result.get("complete") and result.get("returns", 0) >= 1, short(text))
+        state["words"] = re.findall(r"^\s*(?:=>|\*)?\s*[0-9A-F]{8}: ([0-9A-F]{8})", text, re.M)[:2]
+        expect(len(state["words"]) == 2, short(text))
+        return short(text.split("\n")[0], 120)
+
+    def trace():
+        text, result = call("trace_function", {"address": state["target"], "vis": 20}, timeout=180)
+        expect(result.get("calls", 0) > 0 and result.get("returns", 0) > 0, short(text))
+        return f"{result['calls']} calls, {result['returns']} returns"
+
+    def breakpoint_stop():
+        target = state["target"].upper().zfill(8)
+        text, result = call("set_breakpoint", {"address": state["target"]})
+        state["bp"] = result["ids"][0]
+        expect(cpu() == 0, "breakpoints need the pure interpreter")
+        text, result = call("continue", {"timeout_ms": 5000})
+        expect(result.get("stopped") and result.get("pc") == target and result.get("breakpoint") == state["bp"],
+               f"{result} {short(text)}")
+        vis = call("get_status")[1]["vis"]
+        time.sleep(0.5)
+        expect(call("get_status")[1]["vis"] == vis, "the game ran on while stopped")
+        text, _ = call("get_registers", {"fpu": True})
+        expect("exact" in text, short(text))
+        text, result = call("step_instruction", {"count": 3})
+        expect("Stepped 3" in text, short(text))
+        text, _ = call("get_callstack")
+        expect("#1 ra" in text, short(text))
+        error, text, _ = client.call("save_state", {"label": "agent-check-never"})
+        expect(error and "stopped by the debugger" in text, f"save_state at a stop: {short(text)}")
+        text, result = call("continue", {"timeout_ms": 5000})
+        expect(result.get("stopped") and result.get("breakpoint") == state["bp"], short(text))
+        return f"stopped at {target}, registers, 3 steps, call stack, savestate refused, stopped again"
+
+    def return_stop():
+        call("set_breakpoint", {"address": state["target"], "on_return": True})
+        call("remove_breakpoint", {"id": state["bp"]})
+        text, result = call("continue", {"timeout_ms": 5000})
+        expect(result.get("stopped") and result.get("kind") == "return", f"{result} {short(text)}")
+        call("remove_breakpoint", {"all": True})
+        time.sleep(0.5)
+        expect(cpu() == game_cpu, "the CPU emulator did not go back after remove_breakpoint all")
+        return f"stopped at {result['pc']} in the caller"
+
+    def counter():
+        call("pause")
+        call("cheat_search", {"action": "new", "data_type": "u32"})
+        for frames in (1, 1, 2):
+            call("advance_frames", {"frames": frames})
+            text, result = call("cheat_search", {"action": "next", "filter": "previous", "compare": "greater"})
+        text, result = call("cheat_search", {"action": "results", "page_size": 200})
+        candidates = [(r["address"], r["value"]) for r in result.get("results", []) if r["value"] < 0x10000000]
+        expect(candidates, short(text))
+        call("advance_frames", {"frames": 1})
+        for address, value in candidates:
+            now = call("read_memory", {"address": hex(address), "count": 1})[1]["values"][0]
+            if 1 <= now - value <= 2:
+                state["counter"] = address
+                break
+        expect("counter" in state, f"no counter rising by 1 or 2 per frame among {len(candidates)}")
+        call("resume")
+        text, result = call("trace_memory", {"address": hex(state["counter"]), "vis": 20}, timeout=180)
+        expect(result.get("accesses", 0) > 0, short(text))
+        return f"{state['counter']:08X}: {result['accesses']} write(s) in 20 VIs"
+
+    def watchpoint():
+        text, result = call("set_watchpoint", {"address": hex(state["counter"])})
+        text, result = call("continue", {"timeout_ms": 5000})
+        expect(result.get("stopped") and result.get("kind") == "write", f"{result} {short(text)}")
+        call("remove_breakpoint", {"all": True})
+        return f"stopped at {result['pc']} writing {result.get('value')} to {result.get('address')}"
+
+    def break_now():
+        text, result = call("break_now")
+        expect(result.get("stopped"), short(text))
+        text, result = call("continue", {"timeout_ms": 300})
+        expect(result.get("stopped") is False, short(text))
+        call("remove_breakpoint", {"all": True})
+        time.sleep(0.5)
+        expect(cpu() == game_cpu, "the CPU emulator did not go back")
+        return "stopped, then ran on"
+
+    def patches():
+        target = state["target"]
+        error, text, result = client.call("test_patches", {
+            "reference": "agent-check", "measure_frames": 15, "hang_ms": 2000, "screenshots": 0,
+            "candidates": [{"address": target, "template": "words", "words": state["words"], "label": "unchanged"},
+                           {"address": target, "template": "words", "words": ["1000FFFF", "00000000"],
+                            "label": "loop"}]}, timeout=300)
+        if error and "cartridge" in text:
+            return "refused: the recompiler runs that code from the cartridge (GoldenEye)"
+        expect(not error, short(text, 400))
+        candidates = structured_of(result).get("candidates", [])
+        expect(len(candidates) == 2, short(text, 400))
+        unchanged, loop = candidates
+        expect(unchanged.get("skipped") or not unchanged["hung"], f"unchanged hung: {short(text, 400)}")
+        if loop.get("held", True) and not loop.get("skipped"):
+            expect(loop["hung"], f"the infinite loop did not hang: {short(text, 400)}")
+        text, _ = call("disassemble", {"address": target, "count": 2})
+        words = re.findall(r"^\s*(?:=>|\*)?\s*[0-9A-F]{8}: ([0-9A-F]{8})", text, re.M)[:2]
+        expect(words == state["words"], f"a patch stayed: {words}")
+        return short(text.split("\n")[0], 60) + "; the loop hung, nothing stayed"
+
+    def frame_rate():
+        text, result = call("measure_frame_rate", {"vis": 60}, timeout=60)
+        expect(result.get("frames_per_vi", 0) > 0, short(text))
+        return short(text, 90)
+
+    def restore():
+        text, result = call("list_breakpoints")
+        expect("debugger is off" in text.lower(), short(text))
+        expect(cpu() == game_cpu, "the CPU emulator is not the game's")
+        call("resume" if not was_paused else "pause")
+        return "no breakpoint left, the game's CPU emulator, left " + ("paused" if was_paused else "running")
+
+    for name, function in (("profile_functions", profile),
+                           ("disassemble whole_function", disassemble),
+                           ("trace_function", trace),
+                           ("set_breakpoint, continue, registers, steps", breakpoint_stop),
+                           ("set_breakpoint on_return", return_stop),
+                           ("cheat_search for a counter, trace_memory", counter),
+                           ("set_watchpoint", watchpoint),
+                           ("break_now", break_now),
+                           ("test_patches", patches),
+                           ("measure_frame_rate", frame_rate),
+                           ("restore", restore)):
+        checks.run(name, function)
+    # whatever failed above: no breakpoint left behind
+    client.call("remove_breakpoint", {"all": True})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, default=7364)
@@ -615,6 +782,7 @@ def main():
     parser.add_argument("--game", action="store_true", help="also run the checks that need a running game")
     parser.add_argument("--vr", action="store_true", help="also run the checks that need a VR session (implies --game)")
     parser.add_argument("--memory", action="store_true", help="also run the memory and code checks (implies --game)")
+    parser.add_argument("--debug", action="store_true", help="also run the debugger checks (implies --game)")
     parser.add_argument("--out", default="", help="directory for the screenshots")
     args = parser.parse_args()
 
@@ -629,12 +797,14 @@ def main():
         print("The server wants a token (Settings > VR > Agent Server > Token): pass it with --token.")
         return 2
     protocol_checks(client, checks)
-    if args.game or args.vr or args.memory:
+    if args.game or args.vr or args.memory or args.debug:
         game_checks(client, checks, args.out)
     if args.vr:
         vr_checks(client, checks, args.out)
     if args.memory:
         memory_checks(client, checks, args.out)
+    if args.debug:
+        debug_checks(client, checks)
     print(f"{checks.passed} passed, {checks.failed} failed")
     return 1 if checks.failed else 0
 

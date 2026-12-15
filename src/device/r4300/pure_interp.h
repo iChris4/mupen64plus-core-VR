@@ -22,8 +22,10 @@
 #ifndef M64P_DEVICE_R4300_PURE_INTERP_H
 #define M64P_DEVICE_R4300_PURE_INTERP_H
 
+#include <stdint.h>
+
 struct r4300_core;
 
-void run_pure_interpreter(struct r4300_core* r4300);
+void run_pure_interpreter(struct r4300_core* r4300, uint32_t start_address);
 
 #endif /* M64P_DEVICE_R4300_PURE_INTERP_H */

@@ -2000,6 +2000,8 @@ m64p_error main_run(void)
     lircStop();
 #endif // WITH_LIRC
 
+    /* the agent's breakpoints and records */
+    agent_debug_end();
 #ifdef DBG
     if (g_DebuggerActive)
         destroy_debugger();

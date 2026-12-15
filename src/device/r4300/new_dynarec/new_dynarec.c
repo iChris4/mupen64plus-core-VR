@@ -8873,6 +8873,26 @@ void new_dynarec_init(void)
   arch_init();
 }
 
+void new_dynarec_resume_at(uint32_t pc)
+{
+  u_int page;
+
+  /* nothing is compiled yet */
+  memset(g_dev.r4300.cached_interp.invalid_code, 1, 0x100000);
+  /* the dynarec generates TLB lookups once the game maps pages */
+  using_tlb = 0;
+  for (page = 0; page < 0x100000; page++) {
+    if (page == 0x80000) page = 0xC0000;
+    if (g_dev.r4300.cp0.tlb.LUT_r[page]) {
+      using_tlb = 1;
+      break;
+    }
+  }
+  /* rebuilds memory_map from the TLB */
+  invalidate_all_pages();
+  g_dev.r4300.new_dynarec_hot_state.pcaddr = pc;
+}
+
 void new_dynarec_cleanup(void)
 {
 #if defined(RECOMPILER_DEBUG) && !defined(RECOMP_DBG)

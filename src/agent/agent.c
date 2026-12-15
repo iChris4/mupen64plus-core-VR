@@ -36,6 +36,7 @@ typedef SDL_mutex agent_mutex;
 #include "main/rom.h"
 #include "osal/preproc.h"
 #include "plugin/plugin.h"
+#include "vr/vr.h"
 
 #include "agent.h"
 
@@ -120,6 +121,20 @@ void agent_new_frame(void)
 int agent_in_tick(void)
 {
     return l_point != -1;
+}
+
+uint64_t agent_vi_count(void)
+{
+    /* written on this thread */
+    return l_vis;
+}
+
+void agent_break_idle(void)
+{
+    /* in VR, keep the headset showing the last picture; the runtime paces this */
+    if (!vr_idle_frame())
+        SDL_Delay(10);
+    run_tick(M64P_AGENT_AT_BREAK);
 }
 
 int agent_controller_merge(int control_id, uint32_t *input)
@@ -255,5 +270,123 @@ EXPORT m64p_error CALL Agent_WriteMemory(uint32_t address, const void *bytes, si
         dram[(address + i) ^ S8] = in[i];
     invalidate_r4300_cached_code(&g_dev.r4300, R4300_KSEG0 + address, size);
     invalidate_r4300_cached_code(&g_dev.r4300, R4300_KSEG1 + address, size);
+    return M64ERR_SUCCESS;
+}
+
+/* Where the CPU finds the page of virtual address `vaddr` now: a host pointer to
+ * the page's first byte, in RDRAM (*in_rdram set) or in the cartridge image
+ * (both hold host words, bytes through S8); NULL when nothing maps it. */
+static const uint8_t *virtual_page(uint32_t vaddr, int *in_rdram)
+{
+    const uint8_t *dram = (const uint8_t *)g_dev.rdram.dram;
+    const uint32_t page = vaddr & ~UINT32_C(0xfff);
+    uint32_t physical;
+
+    *in_rdram = 1;
+    if ((vaddr & UINT32_C(0xc0000000)) == UINT32_C(0x80000000))
+    {
+        physical = page & UINT32_C(0x1fffffff);
+        return physical < g_dev.rdram.dram_size ? dram + physical : NULL;
+    }
+#ifdef NEW_DYNAREC
+    /* The recompiler runs a page through its own map, which follows the TLB
+     * except for its speed hack for GoldenEye: that one runs the game's
+     * 7Fxxxxxx code from the cartridge, where the game would page it into RDRAM
+     * itself (see tlb_speed_hacks). */
+    if (get_r4300_emumode(&g_dev.r4300) == EMUMODE_DYNAREC)
+    {
+        const uintptr_t map = g_dev.r4300.new_dynarec_hot_state.memory_map[vaddr >> 12];
+        const uint8_t *rom = g_dev.cart.cart_rom.rom;
+        const size_t rom_size = g_dev.cart.cart_rom.rom_size;
+        uintptr_t host;
+
+        if ((intptr_t)map < 0)
+            return NULL;
+        /* the map holds (host - vaddr) >> 2, with a write-protect flag on top */
+        host = (uintptr_t)(map << 2) + page;
+        if (host >= (uintptr_t)dram && host - (uintptr_t)dram < g_dev.rdram.dram_size)
+            return (const uint8_t *)host;
+        *in_rdram = 0;
+        if (rom != NULL && rom_size >= 0x1000 && host >= (uintptr_t)rom &&
+            host - (uintptr_t)rom <= rom_size - 0x1000)
+            return (const uint8_t *)host;
+        return NULL;
+    }
+#endif
+    /* the TLB's table holds KSEG0 addresses of the pages (see tlb.c) */
+    physical = g_dev.r4300.cp0.tlb.LUT_r[vaddr >> 12] & UINT32_C(0x1ffff000);
+    if (g_dev.r4300.cp0.tlb.LUT_r[vaddr >> 12] == 0 || physical >= g_dev.rdram.dram_size)
+        return NULL;
+    return dram + physical;
+}
+
+EXPORT m64p_error CALL Agent_VirtualToPhysical(uint32_t vaddr, uint32_t *paddr)
+{
+    const uint8_t *page;
+    int in_rdram;
+
+    if (!g_EmulatorRunning || g_dev.rdram.dram == NULL)
+        return M64ERR_INVALID_STATE;
+    if (paddr == NULL)
+        return M64ERR_INPUT_ASSERT;
+    if ((vaddr & UINT32_C(0xc0000000)) == UINT32_C(0x80000000))
+    {
+        *paddr = vaddr & UINT32_C(0x1fffffff);
+        return M64ERR_SUCCESS;
+    }
+    page = virtual_page(vaddr, &in_rdram);
+    if (page == NULL)
+        return M64ERR_INPUT_NOT_FOUND;
+    if (!in_rdram)
+        return M64ERR_UNSUPPORTED;
+    *paddr = (uint32_t)(page - (const uint8_t *)g_dev.rdram.dram) | (vaddr & UINT32_C(0xfff));
+    return M64ERR_SUCCESS;
+}
+
+EXPORT m64p_error CALL Agent_ReadVirtual(uint32_t vaddr, void *bytes, size_t size)
+{
+    uint8_t *out = (uint8_t *)bytes;
+    size_t done = 0;
+
+    if (!g_EmulatorRunning || g_dev.rdram.dram == NULL || !agent_in_tick())
+        return M64ERR_INVALID_STATE;
+    if (bytes == NULL && size > 0)
+        return M64ERR_INPUT_ASSERT;
+    while (done < size)
+    {
+        const uint32_t address = vaddr + (uint32_t)done;
+        uint32_t offset = address & UINT32_C(0xfff);
+        size_t n = 0x1000 - offset;
+        int in_rdram;
+        const uint8_t *page = virtual_page(address, &in_rdram);
+
+        if (page == NULL)
+            return M64ERR_INPUT_NOT_FOUND;
+        if (n > size - done)
+            n = size - done;
+        for (; n > 0; --n, ++offset)
+            out[done++] = page[offset ^ S8];
+    }
+    return M64ERR_SUCCESS;
+}
+
+/* ---- CPU emulator ---- */
+
+EXPORT int CALL Agent_GetCpuEmulator(void)
+{
+    if (!g_EmulatorRunning)
+        return -1;
+    return (int) get_r4300_emumode(&g_dev.r4300);
+}
+
+EXPORT m64p_error CALL Agent_SetCpuEmulator(int emulator)
+{
+    if (!g_EmulatorRunning)
+        return M64ERR_INVALID_STATE;
+    if (emulator < EMUMODE_PURE_INTERPRETER || emulator > EMUMODE_DYNAREC)
+        return M64ERR_INPUT_ASSERT;
+    if (!r4300_can_switch_emumode((unsigned int) emulator))
+        return M64ERR_UNSUPPORTED;
+    r4300_request_emumode(&g_dev.r4300, emulator);
     return M64ERR_SUCCESS;
 }
