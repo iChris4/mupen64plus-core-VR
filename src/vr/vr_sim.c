@@ -151,6 +151,7 @@ static void vr_sim_locate(void)
 
     vr_views_update(views, XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT);
     g_vr.frame.frame_id++;
+    vr_agent_views_located();
     g_vr.frame.display_period = 11111111;
     g_vr.frame.display_time = vr_host_time_ns();
 }
@@ -339,6 +340,7 @@ m64p_error vr_sim_release(int eye)
 {
     if (!g_vr.acquired[eye])
         return M64ERR_INVALID_STATE;
+    vr_agent_released(eye, l_sim.texture[eye][g_vr.acquired_index[eye]]);
     g_vr.acquired[eye] = 0;
     g_vr.released_once[eye] = 1;
     return M64ERR_SUCCESS;

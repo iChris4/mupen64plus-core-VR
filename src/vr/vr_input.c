@@ -490,7 +490,9 @@ static void vr_input_update(void)
         return;
     l_in.last_update_ns = now;
 
-    if (g_vr.sim) {
+    if (vr_agent_hands(&l_in.hands)) {
+        readable = 1;   /* an agent's (vr_agent.c) */
+    } else if (g_vr.sim) {
         vr_sim_hands(&l_in.hands);
         readable = 1;
     } else {

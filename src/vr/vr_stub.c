@@ -19,9 +19,11 @@
  *   51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.          *
  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
-/* The VR_* exports of a core built without VR support (VR=0). */
+/* The VR_* exports of a core built without VR support (VR=0), and the VR
+ * functions of api/m64p_agent.h. */
 
 #define M64P_CORE_PROTOTYPES 1
+#include "api/m64p_agent.h"
 #include "api/m64p_types.h"
 #include "api/m64p_vr.h"
 
@@ -72,5 +74,35 @@ EXPORT m64p_error CALL VR_Submit(const m64p_vr_submit *submit)
 
 EXPORT m64p_error CALL VR_Recenter(void)
 {
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL Agent_SetVRHead(const m64p_agent_head *head)
+{
+    (void) head;
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL Agent_SetVRHands(const m64p_agent_hands *hands)
+{
+    (void) hands;
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL Agent_GetVRInfo(m64p_agent_vr_info *info)
+{
+    (void) info;
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL Agent_SetEyeCapture(int seconds)
+{
+    (void) seconds;
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL Agent_ReadEye(int eye, void *pixels, size_t size, m64p_agent_eye_info *info)
+{
+    (void) eye; (void) pixels; (void) size; (void) info;
     return M64ERR_UNSUPPORTED;
 }

@@ -203,6 +203,76 @@ int vr_gl_sim_write_bmp(uint32_t name, unsigned int width, unsigned int height, 
     return ok;
 }
 
+/* ---- copies of the eye images for the agent (vr_agent.c). The copy is raw
+ * (glCopyImageSubData): an sRGB image's bytes stay as they are, which a blit
+ * would decode on some drivers. */
+
+typedef void (APIENTRY *vr_glCopyImageSubData_t)(GLuint src, GLenum src_target, GLint src_level, GLint src_x,
+                                                 GLint src_y, GLint src_z, GLuint dst, GLenum dst_target,
+                                                 GLint dst_level, GLint dst_x, GLint dst_y, GLint dst_z,
+                                                 GLsizei width, GLsizei height, GLsizei depth);
+
+int vr_gl_copy_image(uint32_t source, uint32_t *copy, unsigned int *copy_width, unsigned int *copy_height,
+                     unsigned int width, unsigned int height)
+{
+    static vr_glCopyImageSubData_t copy_image = NULL;
+    static int looked_up = 0;
+
+    if (!looked_up) {
+        copy_image = (vr_glCopyImageSubData_t) (void (*)(void)) wglGetProcAddress("glCopyImageSubData");
+        looked_up = 1;
+    }
+    if (copy_image == NULL || source == 0 || width == 0 || height == 0)
+        return 0;
+
+    if (*copy == 0 || *copy_width != width || *copy_height != height) {
+        vr_gl_sim_delete_textures(copy, 1);
+        if (!vr_gl_sim_create_textures(copy, 1, width, height)) {
+            vr_gl_sim_delete_textures(copy, 1);
+            return 0;
+        }
+        *copy_width = width;
+        *copy_height = height;
+    }
+
+    while (glGetError() != GL_NO_ERROR) {}
+    copy_image(source, GL_TEXTURE_2D, 0, 0, 0, 0, *copy, GL_TEXTURE_2D, 0, 0, 0, 0,
+               (GLsizei) width, (GLsizei) height, 1);
+    return glGetError() == GL_NO_ERROR;
+}
+
+int vr_gl_read_rgba(uint32_t texture, void *pixels)
+{
+    vr_glBindBuffer_t bind_buffer = vr_gl_bind_buffer();
+    GLint bound = 0, pack = 0, alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
+
+    while (glGetError() != GL_NO_ERROR) {}
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &row_length);
+    glGetIntegerv(GL_PACK_SKIP_ROWS, &skip_rows);
+    glGetIntegerv(GL_PACK_SKIP_PIXELS, &skip_pixels);
+    if (pack != 0 && bind_buffer != NULL)
+        bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+
+    glBindTexture(GL_TEXTURE_2D, (GLuint) bound);
+    glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+    glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
+    glPixelStorei(GL_PACK_SKIP_ROWS, skip_rows);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, skip_pixels);
+    if (pack != 0 && bind_buffer != NULL)
+        bind_buffer(GL_PIXEL_PACK_BUFFER, (GLuint) pack);
+    return glGetError() == GL_NO_ERROR;
+}
+
 #else
 
 int vr_gl_fill_binding(void *binding_storage, size_t storage_size, const void **binding_out)
@@ -235,6 +305,19 @@ void vr_gl_sim_delete_textures(uint32_t *names, unsigned int count)
 int vr_gl_sim_write_bmp(uint32_t name, unsigned int width, unsigned int height, const char *path)
 {
     (void) name; (void) width; (void) height; (void) path;
+    return 0;
+}
+
+int vr_gl_copy_image(uint32_t source, uint32_t *copy, unsigned int *copy_width, unsigned int *copy_height,
+                     unsigned int width, unsigned int height)
+{
+    (void) source; (void) copy; (void) copy_width; (void) copy_height; (void) width; (void) height;
+    return 0;
+}
+
+int vr_gl_read_rgba(uint32_t texture, void *pixels)
+{
+    (void) texture; (void) pixels;
     return 0;
 }
 

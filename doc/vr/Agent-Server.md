@@ -6,8 +6,8 @@ help the user make N64 games comfortable in VR. It is a port of DolphinXR's Agen
 it: the user's own agent connects to it. The server is off by default.
 
 Milestones:
-- **A1 (this version):** the server, emulation control, screenshots of RMG's window, the log.
-- A2: VR settings, the agent's head and hands, the VR controllers and the N64 controller,
+- A1: the server, emulation control, screenshots of RMG's window, the log.
+- **A2 (this version):** VR settings, the agent's head and VR controllers, the N64 controller,
   screenshots of each eye.
 - A3: GLideN64 draw captures, previews and element rules.
 - A4: RDRAM reads and writes, memory search, GameShark codes.
@@ -58,15 +58,18 @@ SSE), and the server keeps no sessions. Both protocol eras:
 `initialize` and `server/discover` return the agent instructions (`Agent/Instructions.cpp`).
 `tools/call` reports arguments that are not in the tool's schema; they are usually typos.
 
-## Tools (A1)
+## Tools
 
 | Group | Tools |
 |---|---|
-| Emulation | `get_status` (anytime: state, ROM name and MD5, speed, VR session state, VI and frame counters, the ROM started last, the running call), `cancel_tool` (anytime), `pause`, `resume`, `advance_frames`, `set_speed` (turbo: the speed limiter off; speed factor) |
+| Emulation | `get_status` (anytime: state, ROM name and MD5, speed, the VR session, VI and frame counters, the ROM started last, the running call), `cancel_tool` (anytime), `pause`, `resume`, `advance_frames`, `set_speed` (turbo: the speed limiter off; speed factor) |
 | Savestates | `save_state` / `load_state` / `list_states`. Labels go to `<save state directory>/agent/<MD5>-<label>.st`. The user's slots 0-9 are loaded on request and written only with `overwrite_user_slot=true`. |
 | Lifecycle | `boot_game` (a path, or the ROM started last), `stop_game` (anytime), `restart_game`, `reset_game` (soft, or `hard=true`), `quit_rmg` (anytime). No confirmation dialogs. |
-| Screenshot | `screenshot` (anytime: the picture in RMG's window as PNG, `max_width`, `advance`) |
+| Screenshot | `screenshot` (anytime: PNG, `max_width` per picture, `advance`; `eyes`: in a VR session `auto` gives both eye pictures side by side, else RMG's window; `desktop`, `left`, `right`, `both`) |
 | Log | `read_log` (anytime: what RMG's log window gets, plus the server's own `[Agent]` lines; `regex`, `level`, `since_seq`, `max_lines`) |
+| VR settings (A2) | `list_vr_settings`, `get_vr_setting`, `set_vr_setting` (global `[VR]` keys, or `scope=game`: the ROM's `VR_*` keys; `value` null is the default, or for a game key, not set), `save_vr_settings`, `reset_vr_settings` |
+| VR session (A2) | `recenter_vr`, `set_vr_pose` / `clear_vr_pose` (the agent's head: yaw, pitch, roll in degrees, position in metres from home), `set_vr_controls` / `clear_vr_controls` (the VR controllers' sticks, triggers, grips and buttons) |
+| N64 controller (A2) | `press_input` (steps of buttons and stick timed in VIs, then a screenshot), `list_input_controls` |
 
 ## How it is built
 
@@ -134,6 +137,47 @@ the other ticks it reads the front buffer, the picture on screen. A running game
 its next present; a paused one (or one that stopped drawing) from the front buffer. Rows come
 bottom-up from OpenGL; RMG-Core flips them.
 
+### VR (A2)
+
+- **Eye pictures.** The core copies each eye image when the plugin releases it
+  (`vr_agent_released`, before `xrReleaseSwapchainImage`; the simulator's release too), with
+  `glCopyImageSubData` into an RGBA8 texture: the swapchain may be `GL_SRGB8_ALPHA8`, and a raw
+  copy keeps the stored values (a blit could decode them). The copies of both eyes become the
+  captured picture when the plugin submits them (a mono screen quad uses the left copy for both).
+  `Agent_ReadEye` reads it back (`glGetTexImage`) on the emulation thread, which owns the GL
+  context, and crops the submitted rectangle. Copies cost one image copy per eye and picture, so
+  they run only while an agent works: each tool call renews ten minutes (`Agent_SetEyeCapture`,
+  `McpServerOptions::on_call`), and the server stops them when it stops.
+- **What the headset shows.** Games draw one to three frames ahead of the picture on screen, so
+  a picture shows a change (a pose, a setting) only once it was drawn with views located after
+  the change. GLideN64 puts the `frame_id` of those views in each submit; `Agent_GetVRInfo`
+  gives the last located `frame_id` and the captured picture's. `set_vr_pose`, `clear_vr_pose`,
+  `recenter_vr`, `set_vr_setting` and `reset_vr_settings` wait for a picture with `frame_id` 2
+  past the one located at the change (one may have been in progress); when paused, they let the
+  headset locate those views (it keeps doing so while paused), then step frames until such a
+  picture is shown (Super Mario 64 and Mario Kart 64: 3 or 4 steps). A running screenshot waits
+  for one too. Settings first wait 1.2 s: the core reads
+  `[VR]` again once a second while the game runs (not while paused, when RMG's Settings dialog
+  may be writing them), GLideN64 its settings and the game's keys once a second at frames; when
+  paused, one frame step lets them read.
+- **The agent's head.** `Agent_SetVRHead` replaces the tracked head in `vr_views_update`. Home
+  still follows the tracked head; the agent's head is posed from home, and each eye keeps its
+  offset and rotation from the tracked head (the IPD and canted displays stay right). The views
+  are then used as if tracked: rendered from and submitted with. Angles as in DolphinXR:
+  positive yaw turns right, positive pitch looks up, positive roll tilts left. `get_status`
+  reads the head back from the rig views.
+- **The VR controllers.** `Agent_SetVRHands` replaces the controllers' state in
+  `vr_input_update`, before the mapping to the N64 controller (`[VR] ControllerPort`).
+- **The N64 controller.** `Agent_SetPad` merges into the input plugin's state in
+  `input_plugin_compat.c` after the VR controllers: buttons are added, the stick replaces
+  theirs, and the controller is plugged in while the agent holds it. `press_input` runs each step
+  on the VI counter (resuming a paused game, pausing it again after), then releases the pad.
+- **Settings on the UI thread.** RMG-Core's settings functions keep static state and are not
+  thread-safe, so the settings tools run on RMG's UI thread (`FrontendActions::post`,
+  `RunOnUiThread`). A game key is unset by deleting it (`CoreSettingsDeleteKey`): for the camera
+  keys, presence alone is an override. The agent's changes stay in memory until
+  `save_vr_settings`; `reset_vr_settings` puts back the values they replaced.
+
 ## Checks
 
 `tools/vr/agent_check.py` (standard library) runs against a running RMG:
@@ -143,4 +187,8 @@ bottom-up from OpenGL; RMG-Core flips them.
 - with `--game`: screenshots running and paused (`--out DIR` keeps them), `pause` and
   `advance_frames`, parallel gated calls, a call refused during `advance_frames frames=600`, then
   `cancel_tool`, and the agent savestate `agent-check` (saved, listed, loaded; a user slot
-  refused).
+  refused);
+- with `--vr` (a VR session showing pictures; the simulated headset, `M64P_VR_SIMULATE=1`,
+  will do): the session in `get_status`, eye screenshots (both, left, right, desktop),
+  `set_vr_pose` read back and cleared, `recenter_vr`, VR settings changed, a game key unset and
+  all put back (nothing saved), `set_vr_controls`, and `press_input`.

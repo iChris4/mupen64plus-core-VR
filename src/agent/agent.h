@@ -25,6 +25,8 @@
 #if !defined(M64P_AGENT_AGENT_H)
 #define M64P_AGENT_AGENT_H
 
+#include <stdint.h>
+
 /* After each vertical interrupt. */
 void agent_vi(void);
 /* Each iteration of the pause loop. */
@@ -33,5 +35,13 @@ void agent_paused(void);
 void agent_before_swap(void);
 /* Each frame the video plugin presents. */
 void agent_new_frame(void);
+/* The frontend's tick is running: functions for the emulation thread may be
+ * called. */
+int agent_in_tick(void);
+/* The input plugin's reading of controller control_id (0 to 3), in the
+ * BUTTONS layout, after the VR controllers': adds the agent's controller
+ * (Agent_SetPad) and returns 1 when it plays that one, so it counts as
+ * plugged in. */
+int agent_controller_merge(int control_id, uint32_t *input);
 
 #endif
