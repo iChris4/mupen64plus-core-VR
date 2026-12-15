@@ -34,6 +34,15 @@
 
 #ifdef DBG
 #include "debugger/dbg_debugger.h"
+
+/* the agent's call profile; the debugger sees delay slots too */
+#define DBG_CALL(take_jump, target) \
+   if ((take_jump) && g_dbg_profiling) dbg_profile_call(r4300->interp_PC.addr, (target))
+#define DBG_DELAY_SLOT() \
+   if (g_DebuggerActive) update_debugger(r4300->interp_PC.addr)
+#else
+#define DBG_CALL(take_jump, target)
+#define DBG_DELAY_SLOT()
 #endif
 
 
@@ -52,12 +61,14 @@ static void InterpretOpcode(struct r4300_core* r4300);
       if (cop1 && check_cop1_unusable(r4300)) return; \
       if (link_register != &r4300_regs(r4300)[0]) \
       { \
+          DBG_CALL(take_jump, jump_target); \
           *link_register = SE32(r4300->interp_PC.addr + 8); \
       } \
       if (!likely || take_jump) \
       { \
         r4300->interp_PC.addr += 4; \
         r4300->delay_slot=1; \
+        DBG_DELAY_SLOT(); \
         InterpretOpcode(r4300); \
         cp0_update_count(r4300); \
         r4300->delay_slot=0; \
@@ -752,11 +763,11 @@ void InterpretOpcode(struct r4300_core* r4300)
 	} /* switch ((op >> 26) & 0x3F) */
 }
 
-void run_pure_interpreter(struct r4300_core* r4300)
+void run_pure_interpreter(struct r4300_core* r4300, uint32_t start_address)
 {
    *r4300_stop(r4300) = 0;
    *r4300_pc_struct(r4300) = &r4300->interp_PC;
-   *r4300_pc(r4300) = r4300->cp0.last_addr = r4300->start_address;
+   *r4300_pc(r4300) = r4300->cp0.last_addr = start_address;
 
    while (!*r4300_stop(r4300))
    {

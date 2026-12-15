@@ -47,8 +47,10 @@ extern "C" {
 typedef enum {
     M64P_AGENT_AFTER_VI = 0,    /* after a vertical interrupt */
     M64P_AGENT_PAUSED = 1,      /* in the pause loop */
-    M64P_AGENT_BEFORE_SWAP = 2  /* the video plugin drew a picture and is
+    M64P_AGENT_BEFORE_SWAP = 2, /* the video plugin drew a picture and is
                                    about to present it (its render callback) */
+    M64P_AGENT_AT_BREAK = 3     /* the game is stopped by the debugger (see
+                                   Agent_DebugGetState), as often as paused */
 } m64p_agent_point;
 
 typedef void (*m64p_agent_tick)(void *context, int point);
@@ -120,6 +122,262 @@ EXPORT m64p_error CALL Agent_ReadMemory(uint32_t address, void *bytes, size_t si
 typedef m64p_error (*ptr_Agent_WriteMemory)(uint32_t address, const void *bytes, size_t size);
 #if defined(M64P_CORE_PROTOTYPES)
 EXPORT m64p_error CALL Agent_WriteMemory(uint32_t address, const void *bytes, size_t size);
+#endif
+
+/* The physical address of virtual address `vaddr`: KSEG0 and KSEG1 directly,
+ * the other segments where the CPU finds them now: through the TLB as the game
+ * set it, or with the dynamic recompiler through its own map.
+ * M64ERR_INPUT_NOT_FOUND when nothing maps it; M64ERR_UNSUPPORTED when the CPU
+ * runs it from outside RDRAM (the recompiler's speed hack for GoldenEye runs the
+ * game's 7Fxxxxxx code from the cartridge). Emulation thread. */
+typedef m64p_error (*ptr_Agent_VirtualToPhysical)(uint32_t vaddr, uint32_t *paddr);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_VirtualToPhysical(uint32_t vaddr, uint32_t *paddr);
+#endif
+
+/* Reads `size` bytes at virtual address `vaddr` as the CPU sees them now, in
+ * the N64's byte order (big-endian): from RDRAM, or from the cartridge for pages
+ * the recompiler runs from there. M64ERR_INPUT_NOT_FOUND when a page of the
+ * range is not mapped. In an agent tick. */
+typedef m64p_error (*ptr_Agent_ReadVirtual)(uint32_t vaddr, void *bytes, size_t size);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_ReadVirtual(uint32_t vaddr, void *bytes, size_t size);
+#endif
+
+/* ---- CPU emulator ---- */
+
+/* The CPU emulator running the game: 0 pure interpreter, 1 cached
+ * interpreter, 2 dynamic recompiler; -1 without a game. Any thread. */
+typedef int (*ptr_Agent_GetCpuEmulator)(void);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT int CALL Agent_GetCpuEmulator(void);
+#endif
+
+/* The game goes on in CPU emulator `emulator` (as above) from the end of the
+ * next interrupt, where savestates are taken: no restart, and the core's
+ * settings don't change. Returns at once; Agent_GetCpuEmulator shows the
+ * change (within a VI while the game runs). M64ERR_UNSUPPORTED when this
+ * core can't: the dynarec of a core not built for x86-64 only starts at boot.
+ * Any thread. */
+typedef m64p_error (*ptr_Agent_SetCpuEmulator)(int emulator);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_SetCpuEmulator(int emulator);
+#endif
+
+/* ---- Debugger (a core built with DEBUGGER=1; the others return
+ * M64ERR_UNSUPPORTED) ----
+ *
+ * Breakpoints stop the game, or record a hit and let it go on (trace).
+ * Only the pure interpreter checks them all (Agent_SetCpuEmulator(0)): the
+ * cached interpreter misses some and the dynamic recompiler checks none.
+ * While the game is stopped, the emulation thread keeps calling the tick
+ * (M64P_AGENT_AT_BREAK) and, in VR, keeps the headset showing the last
+ * picture; stopping the emulation still works. */
+
+/* Kinds: one of EXEC, or READ and/or WRITE. */
+#define M64P_AGENT_BP_EXEC   0x01u  /* executing an instruction in the range (virtual addresses) */
+#define M64P_AGENT_BP_READ   0x02u  /* reading a byte of the range (physical addresses) */
+#define M64P_AGENT_BP_WRITE  0x04u  /* writing a byte of the range (physical addresses) */
+/* Options */
+#define M64P_AGENT_BP_TRACE  0x08u  /* record the hit and go on, instead of stopping */
+#define M64P_AGENT_BP_RETURN 0x10u  /* EXEC on returns (jr ra): the condition, the hit and
+                                       the stop wait for the end of the delay slot, where
+                                       the result is in v0 and f0 */
+
+/* Conditions: register cond_reg compared with cond_value, 32 bits. */
+typedef enum {
+    M64P_AGENT_COND_NONE = 0,
+    M64P_AGENT_COND_EQ,
+    M64P_AGENT_COND_NE,
+    M64P_AGENT_COND_LT,     /* signed */
+    M64P_AGENT_COND_LE,
+    M64P_AGENT_COND_GT,
+    M64P_AGENT_COND_GE,
+    M64P_AGENT_COND_LTU,    /* unsigned */
+    M64P_AGENT_COND_LEU,
+    M64P_AGENT_COND_GTU,
+    M64P_AGENT_COND_GEU,
+    M64P_AGENT_COND_AND     /* a bit of cond_value is set */
+} m64p_agent_cond;
+
+/* cond_reg: 0 to 31 the general registers (their low 32 bits), or: */
+#define M64P_AGENT_REG_VALUE 32 /* READ, WRITE: the bytes read or written */
+
+typedef struct {
+    unsigned int size;      /* sizeof(m64p_agent_breakpoint), set by the caller
+                             * (in a list: in the first one) */
+    int id;                 /* set by the core; stays while it exists */
+    uint32_t flags;         /* M64P_AGENT_BP_* */
+    uint32_t address;       /* first byte */
+    uint32_t end_address;   /* last byte (EXEC: the last instruction's address) */
+    int cond;               /* m64p_agent_cond */
+    int cond_reg;
+    uint32_t cond_value;
+    /* in Agent_DebugListBreakpoints: */
+    int enabled;
+    int agent;              /* added through Agent_DebugAddBreakpoint; 0 a debugger
+                             * frontend's (it always stops) */
+    uint64_t hits;          /* hits with the condition true */
+} m64p_agent_breakpoint;
+
+/* A recorded hit. GPRs are their low 32 bits. */
+typedef struct {
+    uint64_t number;        /* hits are numbered from 1 since Agent_DebugEnable */
+    int id;                 /* the breakpoint */
+    uint32_t kind;          /* M64P_AGENT_BP_EXEC, READ or WRITE, plus RETURN */
+    uint32_t pc;            /* the instruction (a return: the jr) */
+    uint32_t ra, sp;
+    uint32_t a[4];
+    uint32_t v0;            /* a return: after the delay slot */
+    uint32_t f0;            /* bits of f0 as a single; a return: after the delay slot */
+    uint32_t address;       /* READ, WRITE: the first byte (physical) */
+    uint32_t value;         /* READ, WRITE: the bytes */
+    uint32_t access_size;   /* READ, WRITE: 1, 2 or 4 bytes (a doubleword is two words) */
+    uint64_t vi;            /* vertical interrupts so far (Agent_GetCounters) */
+} m64p_agent_hit;
+
+typedef struct {
+    unsigned int size;      /* sizeof(m64p_agent_debug_state), set by the caller */
+    int enabled;            /* Agent_DebugEnable */
+    int active;             /* the core checks breakpoints (also a debugger frontend's) */
+    int stopped;            /* the game is stopped */
+    uint64_t stops;         /* times it stopped: a new stop changes it */
+    /* the last stop: */
+    int id;                 /* the breakpoint; -1 a step or Agent_DebugBreak */
+    uint32_t kind;          /* M64P_AGENT_BP_EXEC, READ or WRITE, plus RETURN; 0 a step
+                             * or Agent_DebugBreak */
+    uint32_t pc;            /* the instruction about to run; READ, WRITE: the one
+                             * accessing memory */
+    int delay_slot;         /* pc is in a jump's delay slot */
+    uint32_t address;       /* READ, WRITE */
+    uint32_t value;
+    uint32_t access_size;
+    /* */
+    uint64_t hits;          /* the last recorded hit's number */
+    int profiling;          /* Agent_DebugProfile */
+} m64p_agent_debug_state;
+
+/* Turns the agent's debugging on, or off: off removes the agent's
+ * breakpoints, its hits and its call profile, and lets a stopped game go on.
+ * Ending the emulation turns it off. Emulation thread. */
+typedef m64p_error (*ptr_Agent_DebugEnable)(int enable);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_DebugEnable(int enable);
+#endif
+
+/* Adds a breakpoint (enabled) and sets bp->id. M64ERR_NO_MEMORY when the
+ * core's list is full (128). Emulation thread. */
+typedef m64p_error (*ptr_Agent_DebugAddBreakpoint)(m64p_agent_breakpoint *bp);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_DebugAddBreakpoint(m64p_agent_breakpoint *bp);
+#endif
+
+/* Removes the agent's breakpoint `id`, or all of them with -1. Emulation
+ * thread. */
+typedef m64p_error (*ptr_Agent_DebugRemoveBreakpoint)(int id);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_DebugRemoveBreakpoint(int id);
+#endif
+
+/* Copies up to `max` breakpoints and sets *count to how many there are.
+ * Emulation thread. */
+typedef m64p_error (*ptr_Agent_DebugListBreakpoints)(m64p_agent_breakpoint *list, unsigned int max, unsigned int *count);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_DebugListBreakpoints(m64p_agent_breakpoint *list, unsigned int max, unsigned int *count);
+#endif
+
+/* Copies up to `max` recorded hits, oldest first, from number `first` (the
+ * core keeps the last 32768: the first copied may be later). Emulation
+ * thread. */
+typedef m64p_error (*ptr_Agent_DebugReadHits)(uint64_t first, m64p_agent_hit *hits, unsigned int max, unsigned int *count);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_DebugReadHits(uint64_t first, m64p_agent_hit *hits, unsigned int max, unsigned int *count);
+#endif
+
+/* Any thread. */
+typedef m64p_error (*ptr_Agent_DebugGetState)(m64p_agent_debug_state *state);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_DebugGetState(m64p_agent_debug_state *state);
+#endif
+
+/* A stopped game goes on: with steps 0 until a breakpoint stops it, else
+ * for `steps` instructions (a delay slot is one; breakpoints are ignored).
+ * M64ERR_INVALID_STATE when it isn't stopped. Any thread. */
+typedef m64p_error (*ptr_Agent_DebugContinue)(int steps);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_DebugContinue(int steps);
+#endif
+
+/* Stops the game before the next instruction the interpreter runs. Any
+ * thread. */
+typedef m64p_error (*ptr_Agent_DebugBreak)(void);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_DebugBreak(void);
+#endif
+
+typedef struct {
+    unsigned int size;          /* sizeof(m64p_agent_registers), set by the caller */
+    uint32_t pc;                /* the program counter: after a READ or WRITE stop, the
+                                 * accessing instruction + 4 */
+    int delay_slot;
+    uint64_t gpr[32];
+    uint64_t hi, lo;
+    uint32_t cp0[32];
+    uint32_t fpr_single[32];    /* each register's bits as a single (with Status.FR 0,
+                                 * the odd ones are the high halves of the even ones) */
+    uint64_t fpr_double[32];    /* each register's bits as a double (Status.FR 0: the
+                                 * even ones) */
+    uint32_t fcr31;
+} m64p_agent_registers;
+
+/* Any time, but registers are only exact while stopped or in the tick.
+ * Emulation thread. */
+typedef m64p_error (*ptr_Agent_DebugGetRegisters)(m64p_agent_registers *regs);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_DebugGetRegisters(m64p_agent_registers *regs);
+#endif
+
+/* reg: 1 to 31 a general register, or one of these. */
+#define M64P_AGENT_REG_PC          32  /* stopped at an EXEC breakpoint or a step,
+                                          not in a delay slot, pure interpreter */
+#define M64P_AGENT_REG_HI          33
+#define M64P_AGENT_REG_LO          34
+#define M64P_AGENT_REG_FPR_SINGLE  64  /* + register: its bits as a single */
+#define M64P_AGENT_REG_FPR_DOUBLE  96  /* + register: its bits as a double */
+
+/* Emulation thread, while stopped. */
+typedef m64p_error (*ptr_Agent_DebugSetRegister)(int reg, uint64_t value);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_DebugSetRegister(int reg, uint64_t value);
+#endif
+
+/* The call profile: each call the interpreter makes (jal, jalr, and the
+ * branches that link) counted by call site and target. On starts a new one.
+ * Emulation thread. */
+typedef m64p_error (*ptr_Agent_DebugProfile)(int on);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_DebugProfile(int on);
+#endif
+
+typedef struct {
+    uint32_t target;
+    uint32_t site;          /* the calling instruction */
+    uint64_t count;
+} m64p_agent_call;
+
+/* Copies up to `max` entries of the profile and sets *count to how many it
+ * has, *lost to the calls it could not count (it holds 16384 entries).
+ * Emulation thread. */
+typedef m64p_error (*ptr_Agent_DebugReadProfile)(m64p_agent_call *calls, unsigned int max, unsigned int *count, uint64_t *lost);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_DebugReadProfile(m64p_agent_call *calls, unsigned int max, unsigned int *count, uint64_t *lost);
+#endif
+
+/* The instruction as text ("addiu sp, sp, -0x18"); pc places the branch
+ * targets. Any thread. */
+typedef m64p_error (*ptr_Agent_DebugDisassemble)(uint32_t instruction, uint32_t pc, char *text, size_t size);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_DebugDisassemble(uint32_t instruction, uint32_t pc, char *text, size_t size);
 #endif
 
 /* ---- VR (a core built with VR; the others return M64ERR_UNSUPPORTED) ---- */

@@ -43,5 +43,27 @@ int agent_in_tick(void);
  * (Agent_SetPad) and returns 1 when it plays that one, so it counts as
  * plugged in. */
 int agent_controller_merge(int control_id, uint32_t *input);
+/* Vertical interrupts so far. */
+uint64_t agent_vi_count(void);
+/* One wait of the debugger's stop: a headset frame in VR (else 10 ms), then
+ * the tick. */
+void agent_break_idle(void);
+
+/* The debugger's side (agent_debug.c, a core built with DEBUGGER=1). */
+
+/* Agent breakpoint `id` (kind M64P_BKP_FLAG_EXEC, _READ or _WRITE) hit:
+ * records it and, with stop, becomes the reason of the next stop. Returns
+ * stop. */
+int agent_debug_hit(int id, uint32_t kind, uint32_t pc, uint32_t address, uint32_t value, uint32_t size, int stop);
+/* Return breakpoint `id` is at the jr at pc: its hit waits for the end of
+ * the delay slot (agent_debug_return_done). */
+void agent_debug_return(int id, uint32_t pc);
+/* The delay slot is done: the pending return's hit. Returns 1 to stop. */
+int agent_debug_return_done(void);
+/* The game stopped at pc / goes on. */
+void agent_debug_stopped(uint32_t pc);
+void agent_debug_resumed(void);
+/* The emulation ends. */
+void agent_debug_end(void);
 
 #endif

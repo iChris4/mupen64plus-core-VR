@@ -201,6 +201,15 @@ struct r4300_core
     uint32_t randomize_interrupt;
 
     uint32_t start_address;
+
+    /* A change of CPU emulator during the game (for the agent's debugger):
+     * r4300_request_emumode() asks for it, the end of an interrupt (where
+     * savestates are taken) stops the running emulator, and run_r4300() goes
+     * on with the requested one from there. */
+    volatile int emumode_request;   /* the requested EMUMODE_*, or -1 */
+    int emumode_switch;             /* the running emulator stopped for a change to
+                                     * EMUMODE_* emumode_switch - 1; 0 none */
+    volatile int stop_requested;    /* stop_device() was called: a change never undoes it */
 };
 
 #define R4300_KSEG0 UINT32_C(0x80000000)
@@ -219,6 +228,14 @@ void init_r4300(struct r4300_core* r4300, struct memory* mem, struct mi_controll
 void poweron_r4300(struct r4300_core* r4300);
 
 void run_r4300(struct r4300_core* r4300);
+
+/* Whether the game can go on in emulator emumode without a restart. */
+int r4300_can_switch_emumode(unsigned int emumode);
+/* Asks for the game to go on in emulator emumode (-1 cancels a request).
+ * Any thread; the change happens at the end of the next interrupt. */
+void r4300_request_emumode(struct r4300_core* r4300, int emumode);
+/* Called at the end of an interrupt, where savestates are taken. */
+void r4300_emumode_switch_point(struct r4300_core* r4300);
 
 int64_t* r4300_regs(struct r4300_core* r4300);
 int64_t* r4300_mult_hi(struct r4300_core* r4300);
