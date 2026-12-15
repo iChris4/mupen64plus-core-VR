@@ -137,11 +137,50 @@ XrPosef vr_screen_pose(void)
     return pose;
 }
 
-void vr_views_update(const XrView views[2], XrViewStateFlags flags)
+/* An agent's head (vr_agent.c) in place of the tracked one, posed from home:
+ * the eyes keep their offsets and rotations from the tracked head. */
+static int vr_views_agent(const XrView tracked[2], int position_valid, XrVector3f *centre, XrQuaternionf *head,
+                          XrView posed[2])
+{
+    float angles[3], offset[3];
+    XrQuaternionf turn, posed_head, tracked_inv;
+    XrVector3f from_home, posed_centre;
+    int eye;
+
+    if (!vr_agent_head(angles, offset))
+        return 0;
+    turn = vr_agent_rotation(angles);
+    posed_head = q_mul(g_vr.home.orientation, turn);
+    from_home.x = offset[0]; from_home.y = offset[1]; from_home.z = offset[2];
+    posed_centre = v_add(g_vr.home.position, q_rotate(g_vr.home.orientation, from_home));
+    tracked_inv = q_conj(*head);
+
+    for (eye = 0; eye < 2; ++eye) {
+        XrVector3f eye_offset;
+        XrQuaternionf eye_rotation;
+        if (position_valid) {
+            eye_offset = q_rotate(tracked_inv, v_sub(tracked[eye].pose.position, *centre));
+        } else {
+            eye_offset.x = eye == 0 ? -0.032f : 0.032f;
+            eye_offset.y = eye_offset.z = 0.0f;
+        }
+        eye_rotation = q_normalize(q_mul(tracked_inv, tracked[eye].pose.orientation));
+        posed[eye] = tracked[eye];
+        posed[eye].pose.orientation = q_normalize(q_mul(posed_head, eye_rotation));
+        posed[eye].pose.position = v_add(posed_centre, q_rotate(posed_head, eye_offset));
+    }
+    *centre = posed_centre;
+    *head = q_normalize(posed_head);
+    return 1;
+}
+
+void vr_views_update(const XrView tracked[2], XrViewStateFlags flags)
 {
     m64p_vr_frame *frame = &g_vr.frame;
     const int orientation_valid = (flags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) != 0;
-    const int position_valid = (flags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0;
+    int position_valid = (flags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0;
+    const XrView *views = tracked;
+    XrView posed[2];
     XrVector3f centre;
     XrQuaternionf head, home_inv, head_inv;
     float dot;
@@ -188,6 +227,12 @@ void vr_views_update(const XrView views[2], XrViewStateFlags flags)
         DebugMessage(M64MSG_INFO, "VR: home set to (%.3f, %.3f, %.3f) m, yaw %.1f deg",
                      g_vr.home.position.x, g_vr.home.position.y, g_vr.home.position.z,
                      yaw_of(g_vr.home.orientation) * 57.29578f);
+    }
+
+    /* Home follows the tracked head only: an agent's head is posed from it */
+    if (vr_views_agent(tracked, position_valid, &centre, &head, posed)) {
+        views = posed;
+        position_valid = 1;
     }
 
     home_inv = q_conj(g_vr.home.orientation);

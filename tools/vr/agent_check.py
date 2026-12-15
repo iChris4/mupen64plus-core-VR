@@ -3,11 +3,16 @@
 
     python tools/vr/agent_check.py [--port 7364] [--token TOKEN] [--game] [--out DIR]
 
+    python tools/vr/agent_check.py --vr [--out DIR]
+
 Without --game: the protocol (both eras, header checks, errors), the security checks and the
 tools that need no game. With --game (a game must run): pause, frame steps, screenshots,
 parallel calls, a call refused while another runs emulation, cancel_tool, and the agent
 savestate "agent-check" (written and loaded). The game is left paused or running as it was.
---out DIR writes the screenshots there.
+With --vr (implies --game; a VR session must show pictures, the simulated headset will do):
+eye screenshots, the agent's head pose and VR controls, recenter, VR settings changed in
+memory and put back (nothing is saved), and N64 controller input (press_input moves the
+game: load a savestate afterwards). --out DIR writes the screenshots there.
 """
 
 import argparse
@@ -238,7 +243,8 @@ def game_checks(client, checks, out_dir):
         error, text, result = client.call("screenshot", {"max_width": 640})
         expect(not error, short(text))
         width, height = save_png(out_dir, "running.png", result)
-        expect(width <= 640, f"width {width}")
+        # in a VR session both eyes side by side, 8 pixels apart
+        expect(width <= (2 * 640 + 8 if "eyes" in text else 640), f"width {width}")
         return f"{width}x{height}"
 
     def pause_and_step():
@@ -325,11 +331,109 @@ def game_checks(client, checks, out_dir):
         checks.run(name, function)
 
 
+def vr_checks(client, checks, out_dir):
+    error, text, result = client.call("get_status")
+    structured = result.get("structuredContent", {})
+    if not structured.get("running") or not 3 <= structured.get("vr_state", -1) <= 5:
+        print("SKIP VR checks: no game, or no VR session showing pictures")
+        return
+    was_paused = structured.get("paused")
+
+    def status_text():
+        return client.call("get_status")[1]
+
+    def session_status():
+        text = status_text()
+        expect("eye images" in text and "Head from home" in text, short(text))
+        return short(text.split("\n")[3], 100)
+
+    def eye_screenshots():
+        client.call("pause")
+        sizes = []
+        for eyes, name in (("both", "eyes.png"), ("left", "left.png"), ("right", "right.png"),
+                           ("desktop", "desktop.png")):
+            error, text, result = client.call("screenshot", {"eyes": eyes, "max_width": 320, "advance": True})
+            expect(not error, f"{eyes}: {short(text)}")
+            sizes.append(save_png(out_dir, name, result))
+        (both, _), (left, height), (right, _) = sizes[0], sizes[1], sizes[2]
+        expect(left == right == 320 and both == 2 * 320 + 8, f"widths {sizes}")
+        return f"both {both}x{height}, desktop {sizes[3][0]}x{sizes[3][1]}"
+
+    def pose():
+        error, text, _ = client.call("set_vr_pose", {"yaw_deg": 30, "pitch_deg": -10})
+        expect(not error and "shows it now" in text, short(text))
+        status = status_text()
+        expect("yaw 30.0, pitch -10.0" in status and "set_vr_pose" in status, short(status))
+        error, text, result = client.call("screenshot", {"eyes": "left", "max_width": 320})
+        save_png(out_dir, "pose.png", result)
+        error, text, _ = client.call("clear_vr_pose")
+        expect(not error and "shows it now" in text, short(text))
+        expect("(tracked)" in status_text(), "still the agent's head after clear_vr_pose")
+        return "set, read back, cleared"
+
+    def recenter():
+        error, text, _ = client.call("recenter_vr")
+        expect(not error and "Recentred" in text, short(text))
+
+    def settings():
+        error, text, _ = client.call("list_vr_settings")
+        expect(not error and "UnitsPerMeter" in text and "CameraHeight" in text, short(text))
+        error, before, _ = client.call("get_vr_setting", {"key": "ScreenDistance"})
+        expect(not error, short(before))
+        error, text, _ = client.call("set_vr_setting", {"key": "ScreenDistance", "value": 3.25})
+        expect(not error and "-> 3.25" in text, short(text))
+        error, text, _ = client.call("get_vr_setting", {"key": "ScreenDistance"})
+        expect("3.25" in text, short(text))
+        error, text, _ = client.call("set_vr_setting", {"key": "CameraHeight", "value": 0.5, "scope": "game"})
+        expect(not error and "-> 0.5" in text, short(text))
+        error, text, _ = client.call("set_vr_setting", {"key": "CameraHeight", "value": None, "scope": "game"})
+        expect(not error and "-> not set" in text, short(text))
+        error, text, _ = client.call("reset_vr_settings")
+        expect(not error and "Put back" in text, short(text))
+        error, after, _ = client.call("get_vr_setting", {"key": "ScreenDistance"})
+        expect(after.replace(" *", "") == before, f"{short(before)} / {short(after)}")
+        return "changed, unset, put back"
+
+    def controls():
+        error, text, _ = client.call("set_vr_controls", {"left_x": 0.5, "buttons": ["a"]})
+        expect(not error and "buttons a" in text and "(0.5, 0)" in text and "unknown argument" not in text, short(text))
+        expect("set_vr_controls" in status_text(), "get_status does not show the agent's controls")
+        error, text, _ = client.call("clear_vr_controls")
+        expect(not error, short(text))
+
+    def press_input():
+        error, text, _ = client.call("list_input_controls")
+        expect(not error and "C-Up" in text, short(text))
+        error, text, result = client.call(
+            "press_input", {"steps": [{"press": ["A"], "frames": 4}, {"frames": 4}], "max_width": 240})
+        expect(not error and "A 4" in text, short(text))
+        save_png(out_dir, "press_input.png", result)
+        status = client.call("get_status")[2]["structuredContent"]
+        expect(status["paused"], "press_input did not leave the game paused")
+        return short(text.split("\n")[0], 90)
+
+    def restore():
+        error, text, _ = client.call("resume" if not was_paused else "pause")
+        expect(not error, short(text))
+        return "left " + ("paused" if was_paused else "running")
+
+    for name, function in (("VR session in get_status", session_status),
+                           ("eye screenshots", eye_screenshots),
+                           ("set_vr_pose, clear_vr_pose", pose),
+                           ("recenter_vr", recenter),
+                           ("VR settings in memory", settings),
+                           ("set_vr_controls, clear_vr_controls", controls),
+                           ("press_input", press_input),
+                           ("restore the pause state", restore)):
+        checks.run(name, function)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, default=7364)
     parser.add_argument("--token", default="")
     parser.add_argument("--game", action="store_true", help="also run the checks that need a running game")
+    parser.add_argument("--vr", action="store_true", help="also run the checks that need a VR session (implies --game)")
     parser.add_argument("--out", default="", help="directory for the screenshots")
     args = parser.parse_args()
 
@@ -344,8 +448,10 @@ def main():
         print("The server wants a token (Settings > VR > Agent Server > Token): pass it with --token.")
         return 2
     protocol_checks(client, checks)
-    if args.game:
+    if args.game or args.vr:
         game_checks(client, checks, args.out)
+    if args.vr:
+        vr_checks(client, checks, args.out)
     print(f"{checks.passed} passed, {checks.failed} failed")
     return 1 if checks.failed else 0
 

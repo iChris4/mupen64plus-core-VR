@@ -28,6 +28,7 @@
 
 #include "main/main.h"
 #include "main/netplay.h"
+#include "agent/agent.h"
 #include "vr/vr.h"
 
 #include <stdint.h>
@@ -87,11 +88,13 @@ static m64p_error input_plugin_get_input(void* opaque, uint32_t* input_)
         cin_compat->last_pak_type = Controls[cin_compat->control_id].Plugin; //disable pak switching for netplay
     }
 
-    /* the VR controllers, when they play as this controller (src/vr/vr_input.c);
-     * they plug it in even when the plugin found no device for it */
+    /* the VR controllers, when they play as this controller (src/vr/vr_input.c),
+     * then an agent's (src/agent/agent.c); they plug it in even when the
+     * plugin found no device for it */
     if (!netplay_is_init()) {
         uint32_t value = keys.Value;
         vr_controllers = vr_controller_merge(cin_compat->control_id, &value);
+        vr_controllers |= agent_controller_merge(cin_compat->control_id, &value);
         keys.Value = value;
     }
 

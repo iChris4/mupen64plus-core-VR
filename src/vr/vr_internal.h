@@ -197,6 +197,9 @@ void vr_gl_disable_srgb_write(void);
 int vr_gl_sim_create_textures(uint32_t *names, unsigned int count, unsigned int width, unsigned int height);
 void vr_gl_sim_delete_textures(uint32_t *names, unsigned int count);
 int vr_gl_sim_write_bmp(uint32_t name, unsigned int width, unsigned int height, const char *path);
+int vr_gl_copy_image(uint32_t source, uint32_t *copy, unsigned int *copy_width, unsigned int *copy_height,
+                     unsigned int width, unsigned int height);
+int vr_gl_read_rgba(uint32_t texture, void *pixels);
 
 /* vr_sim.c */
 int vr_sim_requested(void);
@@ -215,6 +218,21 @@ void vr_input_session_end(void);    /* ... is about to be destroyed */
 void vr_input_instance_end(void);   /* the instance is destroyed, its actions with it */
 void vr_input_profile_changed(void);
 void vr_input_idle(void);           /* emulation is paused */
+
+/* vr_agent.c: the agent server's head, VR controller inputs, session
+ * summary and eye picture copies (api/m64p_agent.h) */
+void vr_agent_init(void);                   /* CoreStartup */
+void vr_agent_session_begin(void);          /* a session (or the simulated one) was created */
+void vr_agent_session_end(void);            /* ... is about to be destroyed, the context current */
+void vr_agent_released(int eye, uint32_t image);    /* before the plugin's image of an eye is released */
+void vr_agent_submitted(const m64p_vr_submit *submit);
+void vr_agent_views_located(void);          /* g_vr.frame has new views */
+/* The agent's head (1), or none (0). */
+int vr_agent_head(float yaw_pitch_roll_deg[3], float position[3]);
+/* Its rotation in the rig: Ry(-yaw) Rx(pitch) Rz(roll). */
+XrQuaternionf vr_agent_rotation(const float yaw_pitch_roll_deg[3]);
+/* The agent's VR controller inputs (1), or none (0). */
+int vr_agent_hands(struct vr_hands *hands);
 
 /* vr_session.c */
 int vr_xr_check(XrResult result, const char *what);

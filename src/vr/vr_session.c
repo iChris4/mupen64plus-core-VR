@@ -660,6 +660,7 @@ static void vr_locate_views(XrTime display_time)
 
     vr_views_update(views, view_state.viewStateFlags);
     g_vr.frame.frame_id++;
+    vr_agent_views_located();
 }
 
 static int vr_wait_begin_frame(void)
@@ -1053,6 +1054,7 @@ EXPORT m64p_error CALL VR_Init(m64p_vr_gfx_api api, const void *binding, m64p_vr
         if (vr_sim_init(info) != M64ERR_SUCCESS)
             return M64ERR_SYSTEM_FAIL;
         vr_input_session_begin();
+        vr_agent_session_begin();
         return M64ERR_SUCCESS;
     }
 
@@ -1077,6 +1079,7 @@ EXPORT m64p_error CALL VR_Init(m64p_vr_gfx_api api, const void *binding, m64p_vr
     info->is_srgb = (uint32_t) g_vr.sc_srgb;
 
     vr_input_session_begin();
+    vr_agent_session_begin();
     vr_poll_events();  /* usually IDLE then READY: the session begins right away */
     return M64ERR_SUCCESS;
 }
@@ -1087,11 +1090,13 @@ EXPORT m64p_error CALL VR_Shutdown(void)
 
     if (g_vr.sim) {
         vr_input_session_end();
+        vr_agent_session_end();
         vr_sim_shutdown();
         return M64ERR_SUCCESS;
     }
     if (g_vr.session == XR_NULL_HANDLE)
         return M64ERR_NOT_INIT;
+    vr_agent_session_end();
 
     if (g_vr.frame_begun)
         vr_end_frame(NULL);
@@ -1191,6 +1196,7 @@ EXPORT m64p_error CALL VR_ReleaseImage(int eye)
     if (g_vr.session == XR_NULL_HANDLE || !g_vr.acquired[eye])
         return M64ERR_INVALID_STATE;
 
+    vr_agent_released(eye, g_vr.image_name[eye][g_vr.acquired_index[eye]]);
     vr_gl_flush();
     memset(&release_info, 0, sizeof(release_info));
     release_info.type = XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO;
@@ -1214,6 +1220,7 @@ EXPORT m64p_error CALL VR_Submit(const m64p_vr_submit *submit)
     g_vr.last_submit.size = sizeof(m64p_vr_submit);
     g_vr.have_last_submit = 1;
     l_stats.pictures++;
+    vr_agent_submitted(submit);
     /* into the open frame; otherwise the next one shows it */
     if (g_vr.frame_begun)
         vr_cycle_end(&g_vr.last_submit);

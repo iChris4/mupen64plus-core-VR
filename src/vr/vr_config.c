@@ -47,6 +47,8 @@ void vr_set_core_defaults(void)
     float version;
     int bSaveConfig = 0;
 
+    vr_agent_init();
+
     if (ConfigOpenSection("VR", &l_VRConfig) != M64ERR_SUCCESS || l_VRConfig == NULL)
     {
         DebugMessage(M64MSG_ERROR, "VR: couldn't open config section 'VR'");

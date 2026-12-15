@@ -49,6 +49,15 @@ static agent_mutex *l_count_lock = NULL;
 static uint64_t l_vis = 0;
 static uint64_t l_frames = 0;
 
+/* The agent's N64 controllers (Agent_SetPad), under l_count_lock. */
+#define AGENT_PADS 4
+static int l_pad_active[AGENT_PADS];
+static uint32_t l_pad_keys[AGENT_PADS];
+/* BUTTONS: the 14 N64 buttons; bits 14 and 15 are the input plugin's pak
+ * switches, then the stick */
+#define AGENT_BUTTON_MASK 0x3FFFu
+#define AGENT_STICK_MASK 0xFFFF0000u
+
 /* The first Agent_SetTick happens before emulation starts, on the
  * frontend's thread; the locks are made then. */
 static int make_locks(void)
@@ -104,6 +113,28 @@ void agent_new_frame(void)
     count(&l_frames);
 }
 
+int agent_in_tick(void)
+{
+    return l_point != -1;
+}
+
+int agent_controller_merge(int control_id, uint32_t *input)
+{
+    int active;
+    uint32_t keys;
+
+    if (l_count_lock == NULL || control_id < 0 || control_id >= AGENT_PADS)
+        return 0;
+    SDL_LockMutex(l_count_lock);
+    active = l_pad_active[control_id];
+    keys = l_pad_keys[control_id];
+    SDL_UnlockMutex(l_count_lock);
+    if (!active)
+        return 0;
+    *input = (*input & ~AGENT_STICK_MASK) | (keys & (AGENT_BUTTON_MASK | AGENT_STICK_MASK));
+    return 1;
+}
+
 EXPORT m64p_error CALL Agent_SetTick(m64p_agent_tick tick, void *context)
 {
     if (!make_locks())
@@ -128,6 +159,19 @@ EXPORT m64p_error CALL Agent_GetCounters(m64p_agent_counters *counters)
     SDL_LockMutex(l_count_lock);
     counters->vis = l_vis;
     counters->frames = l_frames;
+    SDL_UnlockMutex(l_count_lock);
+    return M64ERR_SUCCESS;
+}
+
+EXPORT m64p_error CALL Agent_SetPad(int control_id, int active, uint32_t keys)
+{
+    if (control_id < 0 || control_id >= AGENT_PADS)
+        return M64ERR_INPUT_ASSERT;
+    if (!make_locks())
+        return M64ERR_NO_MEMORY;
+    SDL_LockMutex(l_count_lock);
+    l_pad_active[control_id] = active != 0;
+    l_pad_keys[control_id] = active ? keys : 0;
     SDL_UnlockMutex(l_count_lock);
     return M64ERR_SUCCESS;
 }
