@@ -11,8 +11,10 @@ parallel calls, a call refused while another runs emulation, cancel_tool, and th
 savestate "agent-check" (written and loaded). The game is left paused or running as it was.
 With --vr (implies --game; a VR session must show pictures, the simulated headset will do):
 eye screenshots, the agent's head pose and VR controls, recenter, VR settings changed in
-memory and put back (nothing is saved), and N64 controller input (press_input moves the
-game: load a savestate afterwards). --out DIR writes the screenshots there.
+memory and put back (nothing is saved), the draw capture, a preview and an element rule set
+and discarded (nothing is saved; needs RMG-VR's GLideN64 and a game frame with 3D), and N64
+controller input (press_input moves the game: load a savestate afterwards). --out DIR writes
+the screenshots there.
 """
 
 import argparse
@@ -401,6 +403,39 @@ def vr_checks(client, checks, out_dir):
         error, text, _ = client.call("clear_vr_controls")
         expect(not error, short(text))
 
+    def elements():
+        client.call("pause")
+        error, text, _ = client.call("capture_frame", {"frames": 2})
+        expect(not error and text.startswith("Capture") and "2 of 2 game frame(s)" in text, short(text))
+        if "No draw was placed" in text:
+            return "no draws placed (the virtual screen): rules not checked"
+        summary = short(text.split("\n")[0], 100)
+        error, text, _ = client.call("list_elements", {"all": True, "page_size": 300})
+        expect(not error and "\ne1 " in "\n" + text, short(text))
+        free = [line.split(" ")[0] for line in text.split("\n") if "no rule" in line and line.startswith("e")]
+        expect(free, "every element has a rule")
+        error, text, _ = client.call("list_draws", {"element": free[0], "page_size": 3})
+        expect(not error and ("f0#" in text or "f1#" in text), short(text))
+        draw = text.split("\n")[1].split(" ")[0]
+        frame, index = draw[1:].split("#")
+        error, text, _ = client.call("get_draw", {"frame": int(frame), "index": int(index)})
+        expect(not error and f"element {free[0]}" in text and "Rules for it" in text, short(text))
+        error, text, result = client.call("set_preview", {"mode": "isolate", "elements": [free[0]]})
+        expect(not error and "shows it now" in text, short(text))
+        error, text, result = client.call("screenshot", {"eyes": "left", "max_width": 320})
+        save_png(out_dir, "isolate.png", result)
+        error, text, _ = client.call("clear_preview")
+        expect(not error, short(text))
+        error, text, _ = client.call("set_element_rule", {"element": free[0], "placement": "hidden"})
+        expect(not error and "-> hidden" in text and "unsaved agent edit" in text, short(text))
+        error, text, _ = client.call("list_element_rules")
+        expect(not error and "[unsaved edit]" in text, short(text))
+        error, text, _ = client.call("discard_element_rules")
+        expect(not error and "Dropped 1 unsaved" in text, short(text))
+        error, text, _ = client.call("list_element_rules")
+        expect(not error and "[unsaved edit]" not in text, short(text))
+        return summary
+
     def press_input():
         error, text, _ = client.call("list_input_controls")
         expect(not error and "C-Up" in text, short(text))
@@ -423,6 +458,7 @@ def vr_checks(client, checks, out_dir):
                            ("recenter_vr", recenter),
                            ("VR settings in memory", settings),
                            ("set_vr_controls, clear_vr_controls", controls),
+                           ("capture, preview, element rule discarded", elements),
                            ("press_input", press_input),
                            ("restore the pause state", restore)):
         checks.run(name, function)

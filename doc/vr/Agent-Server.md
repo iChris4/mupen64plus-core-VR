@@ -7,9 +7,9 @@ it: the user's own agent connects to it. The server is off by default.
 
 Milestones:
 - A1: the server, emulation control, screenshots of RMG's window, the log.
-- **A2 (this version):** VR settings, the agent's head and VR controllers, the N64 controller,
-  screenshots of each eye.
-- A3: GLideN64 draw captures, previews and element rules.
+- A2: VR settings, the agent's head and VR controllers, the N64 controller, screenshots of each
+  eye.
+- **A3 (this version):** GLideN64 draw captures, previews and element rules.
 - A4: RDRAM reads and writes, memory search, GameShark codes.
 - A5: debugger work (breakpoints, traces), designed after A4.
 
@@ -70,6 +70,9 @@ SSE), and the server keeps no sessions. Both protocol eras:
 | VR settings (A2) | `list_vr_settings`, `get_vr_setting`, `set_vr_setting` (global `[VR]` keys, or `scope=game`: the ROM's `VR_*` keys; `value` null is the default, or for a game key, not set), `save_vr_settings`, `reset_vr_settings` |
 | VR session (A2) | `recenter_vr`, `set_vr_pose` / `clear_vr_pose` (the agent's head: yaw, pitch, roll in degrees, position in metres from home), `set_vr_controls` / `clear_vr_controls` (the VR controllers' sticks, triggers, grips and buttons) |
 | N64 controller (A2) | `press_input` (steps of buttons and stick timed in VIs, then a screenshot), `list_input_controls` |
+| Draws (A3) | `capture_frame` (1 to 60 game frames; steps them when paused), `frame_summary`, `list_elements` (the draws grouped by signature, `e<n>`), `list_draws` (`f<frame>#<index>`; filters, pages), `get_draw` |
+| Previews (A3) | `set_preview` (`skip` hides the selected draws, `isolate` all the others; by elements, draws, textures, combiners or kinds), `clear_preview` |
+| Element rules (A3) | `list_element_rules` (`r<n>`), `set_element_rule`, `remove_element_rule`, `save_element_rules`, `discard_element_rules` |
 
 ## How it is built
 
@@ -178,6 +181,44 @@ bottom-up from OpenGL; RMG-Core flips them.
   keys, presence alone is an override. The agent's changes stay in memory until
   `save_vr_settings`; `reset_vr_settings` puts back the values they replaced.
 
+### Draws and element rules (A3)
+
+GLideN64's element system (`src/VR/VRElements.h`) places each draw of an immersive picture: the
+3D scene in the world, 2D automatically (`VRStereo`), or as a rule of the game asks. A draw's
+signature is its kind (scene, inset, flat, texrect, fillrect), whether the frame's 3D came before
+it, its texture's cache key and its combiner key (fill rects: `0x80...` with the fill colour; copy
+mode: `0x4000000000000000`; a frame buffer as texture: `0xFB...` with its size). Rules live in
+`<user config>/GLideN64-VR/<ROM name>.ini`, which the headset picker (numeric keypad) writes.
+
+- **Plugin exports.** `VR/VRAgentApi.h` (C, looked up by name, optional like the core's):
+  `VRAgent_GetVersion`, `_GetInfo`, `_Capture`, `_GetDraws`, `_SetPreview`, `_GetRules`,
+  `_SetRule`, `_SaveRules`, `_DiscardRules`. RMG-Core includes the header from the vendored
+  GLideN64 and looks the functions up in the video plugin at each call
+  (`CorePluginsGetSymbol`); another video plugin only loses these tools.
+- **Threads.** Elements and the capture live on the thread that runs the display lists, the
+  emulation thread: the tools call the exports from the agent tick after a VI or in the pause
+  loop, between display lists. The preview alone has a lock, so the server can clear it from
+  the UI thread when it stops.
+- **Capture** (`VR/VRAgent.cpp`). `Elements::draw` records each draw of the left eye's walk
+  (signature, bounds in N64 pixels, viewport, vertices, colour image, RDP modes, the texture
+  of the signature's tile, the automatic placement, the matching rule, the result). Recording
+  starts when the next game frame starts (`Elements::endFrame`) and ends when the one after
+  the last starts, so a paused capture of one frame takes two steps. At most 32768 draws. RMG
+  copies them and groups them by signature into elements, numbered in drawing order; the
+  numbers change with each capture.
+- **Previews** hide draws by signature fields (any matcher selects a draw): `skip` the selected
+  ones, `isolate` the others. DolphinXR's pink mode needs a shader change in every generated
+  shader; skip and isolate show the same thing without one. A preview ends with the game, or
+  when the server stops.
+- **Rules session.** Agent edits apply over the file's rules at once and are written only by
+  `save_element_rules` (the whole rules list, as the picker writes it). An edit equal to the
+  file's rule is no edit; removing a file rule is an edit until saved. A picker change first
+  drops the agent's unsaved edits (logged, and counted in `list_element_rules`), then saves:
+  the user's change wins. Unsaved edits end with the game. In the rules test mode
+  (`M64P_VR_RULES_DIR`), saving the game's settings writes the file's rules, not the edits.
+- **What the headset shows.** Previews and rules apply to the next draws; the tools wait for a
+  picture drawn after the change as the VR tools do (`ShowVRChange`).
+
 ## Checks
 
 `tools/vr/agent_check.py` (standard library) runs against a running RMG:
@@ -191,4 +232,6 @@ bottom-up from OpenGL; RMG-Core flips them.
 - with `--vr` (a VR session showing pictures; the simulated headset, `M64P_VR_SIMULATE=1`,
   will do): the session in `get_status`, eye screenshots (both, left, right, desktop),
   `set_vr_pose` read back and cleared, `recenter_vr`, VR settings changed, a game key unset and
-  all put back (nothing saved), `set_vr_controls`, and `press_input`.
+  all put back (nothing saved), `set_vr_controls`, a two-frame capture with `list_elements`,
+  `list_draws` and `get_draw`, an isolate preview, an element rule set, listed and discarded
+  (nothing saved), and `press_input`.
