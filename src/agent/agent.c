@@ -30,7 +30,11 @@ typedef SDL_mutex agent_mutex;
 
 #include "api/m64p_agent.h"
 #include "api/m64p_types.h"
+#include "device/device.h"
+#include "device/r4300/r4300_core.h"
 #include "main/main.h"
+#include "main/rom.h"
+#include "osal/preproc.h"
 #include "plugin/plugin.h"
 
 #include "agent.h"
@@ -187,5 +191,69 @@ EXPORT m64p_error CALL Agent_ReadScreen(void *pixels, int *width, int *height)
     /* Before the swap the new picture is in the back buffer; afterwards it
      * is on screen, in the front buffer. */
     gfx.readScreen(pixels, width, height, l_point == M64P_AGENT_BEFORE_SWAP ? 0 : 1);
+    return M64ERR_SUCCESS;
+}
+
+/* ---- RDRAM ---- */
+
+static int rdram_range(uint32_t address, size_t size)
+{
+    return size <= g_dev.rdram.dram_size && address <= g_dev.rdram.dram_size - size;
+}
+
+EXPORT m64p_error CALL Agent_GetMemoryInfo(m64p_agent_memory_info *info)
+{
+    if (info == NULL || info->size < sizeof(m64p_agent_memory_info))
+        return M64ERR_INPUT_ASSERT;
+    if (!g_EmulatorRunning || g_dev.rdram.dram == NULL)
+        return M64ERR_INVALID_STATE;
+    info->rdram_size = (uint32_t)g_dev.rdram.dram_size;
+    info->entry_point = tohl(ROM_HEADER.PC);
+    return M64ERR_SUCCESS;
+}
+
+/* RDRAM holds the N64's words as host words: a word reads the same on any
+ * host, and bytes are reached through S8. */
+EXPORT m64p_error CALL Agent_ReadMemory(uint32_t address, void *bytes, size_t size)
+{
+    const uint32_t *dram = g_dev.rdram.dram;
+    uint8_t *out = (uint8_t *)bytes;
+    size_t i = 0;
+
+    if (!g_EmulatorRunning || dram == NULL || !agent_in_tick())
+        return M64ERR_INVALID_STATE;
+    if (bytes == NULL || !rdram_range(address, size))
+        return M64ERR_INPUT_ASSERT;
+    for (; i < size && ((address + i) & 3) != 0; ++i)
+        out[i] = ((const uint8_t *)dram)[(address + i) ^ S8];
+    for (; i + 4 <= size; i += 4)
+    {
+        const uint32_t word = dram[(address + i) >> 2];
+        out[i] = (uint8_t)(word >> 24);
+        out[i + 1] = (uint8_t)(word >> 16);
+        out[i + 2] = (uint8_t)(word >> 8);
+        out[i + 3] = (uint8_t)word;
+    }
+    for (; i < size; ++i)
+        out[i] = ((const uint8_t *)dram)[(address + i) ^ S8];
+    return M64ERR_SUCCESS;
+}
+
+EXPORT m64p_error CALL Agent_WriteMemory(uint32_t address, const void *bytes, size_t size)
+{
+    uint8_t *dram = (uint8_t *)g_dev.rdram.dram;
+    const uint8_t *in = (const uint8_t *)bytes;
+    size_t i;
+
+    if (!g_EmulatorRunning || dram == NULL || !agent_in_tick())
+        return M64ERR_INVALID_STATE;
+    if (bytes == NULL || !rdram_range(address, size))
+        return M64ERR_INPUT_ASSERT;
+    if (size == 0)
+        return M64ERR_SUCCESS;
+    for (i = 0; i < size; ++i)
+        dram[(address + i) ^ S8] = in[i];
+    invalidate_r4300_cached_code(&g_dev.r4300, R4300_KSEG0 + address, size);
+    invalidate_r4300_cached_code(&g_dev.r4300, R4300_KSEG1 + address, size);
     return M64ERR_SUCCESS;
 }

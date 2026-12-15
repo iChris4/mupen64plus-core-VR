@@ -13,8 +13,12 @@ With --vr (implies --game; a VR session must show pictures, the simulated headse
 eye screenshots, the agent's head pose and VR controls, recenter, VR settings changed in
 memory and put back (nothing is saved), the draw capture, a preview and an element rule set
 and discarded (nothing is saved; needs RMG-VR's GLideN64 and a game frame with 3D), and N64
-controller input (press_input moves the game: load a savestate afterwards). --out DIR writes
-the screenshots there.
+controller input (press_input moves the game: load a savestate afterwards). With --memory
+(implies --game): RDRAM reads (osMemSize at 80000318, through KSEG0, KSEG1 and physical
+addresses), writes, dumps, a pointer path, watch_memory, cheat_search, a temporary code and
+test_memory_write. They write only libultra's NMI buffer (80000358), while paused or through
+codes that put it back, and test_memory_write loads "agent-check" again. --out DIR writes the
+screenshots there.
 """
 
 import argparse
@@ -22,6 +26,7 @@ import base64
 import http.client
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -464,12 +469,152 @@ def vr_checks(client, checks, out_dir):
         checks.run(name, function)
 
 
+SCRATCH = 0x80000358  # the last word of libultra's osAppNMIBuffer: games read it at boot only
+
+
+def structured_of(result):
+    return result.get("structuredContent", {})
+
+
+def memory_checks(client, checks, out_dir):
+    error, text, result = client.call("get_status")
+    structured = structured_of(result)
+    if not structured.get("running"):
+        print("SKIP memory checks: no game is running")
+        return
+    was_paused = structured.get("paused")
+    state = {}
+
+    def read_word(address):
+        error, text, result = client.call("read_memory", {"address": hex(address), "format": "u32", "count": 1})
+        expect(not error, short(text))
+        return structured_of(result)["values"][0]
+
+    def reads():
+        error, text, result = client.call("read_memory", {"address": "0x80000318", "format": "u32", "count": 1})
+        expect(not error, short(text))
+        size = structured_of(result)["values"][0]
+        expect(size in (0x400000, 0x800000), f"osMemSize {size:#x}")
+        for address in ("0xA0000318", "0x318"):
+            error, text, result = client.call("read_memory", {"address": address, "count": 1})
+            expect(not error and structured_of(result)["values"][0] == size, f"{address}: {short(text)}")
+        error, text, _ = client.call("read_memory", {"address": "0x80000300", "format": "u8", "count": 32})
+        expect(not error and text.count("\n") == 2, short(text))
+        error, text, _ = client.call("read_memory", {"address": hex(0x80000000 + size), "count": 1})
+        expect(error and "not in RDRAM" in text, f"outside RDRAM: {short(text)}")
+        state["mem_size"] = size
+        return f"osMemSize {size:#x} through KSEG0, KSEG1 and physical"
+
+    def writes_and_dumps():
+        client.call("pause")
+        old = read_word(SCRATCH)
+        state["scratch"] = old
+        error, text, _ = client.call("dump_struct", {"address": "0x80000340", "size": 32, "label": "check-a"})
+        expect(not error and "Saved as" in text, short(text))
+        error, text, _ = client.call("write_memory", {"address": hex(SCRATCH), "type": "u32", "values": ["0xA5A5A5A5"]})
+        expect(not error and f"before: {old:08X}" in text, short(text))
+        expect(read_word(SCRATCH) == 0xA5A5A5A5, "the write did not read back")
+        error, text, result = client.call("dump_struct", {"address": "0x80000340", "size": 32, "compare_to": "check-a",
+                                                          "changed_only": True})
+        expect(not error and "1 word(s) changed" in text and "*+018" in text, short(text))
+        error, text, _ = client.call("write_memory", {"address": hex(SCRATCH), "type": "u32", "values": [hex(old)]})
+        expect(not error and read_word(SCRATCH) == old, "the word was not put back")
+        error, text, _ = client.call("write_memory", {"address": hex(SCRATCH), "type": "f32", "floats": [1.5]})
+        expect(not error and read_word(SCRATCH) == 0x3FC00000, short(text))
+        client.call("write_memory", {"address": hex(SCRATCH), "type": "u32", "values": [hex(old)]})
+        expect(read_word(SCRATCH) == old, "the word was not put back")
+        return "written, read back, compared and put back while paused"
+
+    def pointer_path():
+        error, text, result = client.call("find_pointer_paths", {"address": "0x80000318", "max_depth": 1})
+        fixed = structured_of(result).get("fixed", text)
+        match = re.search(r"bss ([0-9A-F]{8})-([0-9A-F]{8})", fixed) or re.search(r"([0-9A-F]{8})-([0-9A-F]{8})", fixed)
+        expect(match, f"no fixed range: {short(text)}")
+        start, end = int(match.group(1), 16), int(match.group(2), 16)
+        # a pointer in the fixed data to a heap object
+        for address in range(start, min(end, start + 0x10000), 0x800):
+            error, text, result = client.call("dump_struct", {"address": hex(address), "size": 2048})
+            expect(not error, short(text))
+            for word in structured_of(result)["words"]:
+                points_to = word.get("points_to", "")
+                if word["kind"] == "pointer" and word["word"] < 0xA0000000 and not points_to.startswith(("boot segment", "bss")):
+                    location = address + word["offset"]
+                    target = word["word"]
+                    error, text, result = client.call("find_pointer_paths", {"address": hex(target), "max_depth": 1,
+                                                                             "label": "check-paths", "show": 200})
+                    expect(not error and f"[{location:08X}]" in text, f"[{location:08X}] not in {short(text)}")
+                    error, text, result = client.call("read_memory", {"path": f"[{location:08X}]", "count": 1})
+                    expect(not error and f"= {target:08X}" in text, short(text))
+                    error, text, _ = client.call("find_pointer_paths", {"check": "check-paths", "address": hex(target)})
+                    expect(not error and "lead to" in text and not text.startswith("0 of"), short(text))
+                    return f"[{location:08X}] -> {target:08X} found, read and checked; fixed: {short(fixed, 90)}"
+        raise AssertionError(f"no pointer to the heap in {start:08X}-{min(end, start + 0x10000):08X}")
+
+    def search():
+        size = state["mem_size"]
+        error, text, _ = client.call("cheat_search", {"action": "new", "data_type": "u32", "value": hex(size)})
+        expect(not error and "candidate" in text, short(text))
+        error, text, _ = client.call("cheat_search", {"action": "next", "filter": "previous", "compare": "equal"})
+        expect(not error, short(text))
+        error, text, result = client.call("cheat_search", {"action": "results", "page_size": 200})
+        addresses = [entry["address"] for entry in structured_of(result).get("results", [])]
+        expect(not error and 0x80000318 in addresses, short(text))
+        return short(text.split("\n")[0], 90)
+
+    def temporary_code_and_watch():
+        old = state["scratch"]
+        error, text, _ = client.call("set_temporary_code", {"label": "check", "writes": [
+            {"address": hex(SCRATCH), "type": "u32", "value": "0x5A5A5A5A"}]})
+        expect(not error and "is on" in text, short(text))
+        error, text, _ = client.call("list_codes", {"max": 5})
+        expect(not error and "GameShark code(s)" in text and "check: " in text, short(text))
+        error, text, result = client.call("watch_memory", {"addresses": [hex(SCRATCH)], "frames": 10})
+        expect(not error and "constant" in text and "5A5A5A5A" in text, short(text))
+        error, text, _ = client.call("set_temporary_code", {"label": "check", "enabled": False})
+        expect(not error and "is off" in text, short(text))
+        error, text, result = client.call("watch_memory", {"addresses": [hex(SCRATCH)], "frames": 4})
+        values = structured_of(result)["addresses"][0]["values"]
+        expect(not error and values[-1] == old, f"not put back: {short(text)}")
+        return "held at every VI, then put back"
+
+    def experiment():
+        old = state["scratch"]
+        error, text, result = client.call("test_memory_write", {
+            "writes": [{"address": hex(SCRATCH), "type": "u32", "value": "0x11111111"}], "reference": "agent-check",
+            "settle_frames": 2, "measure_frames": 10, "max_width": 160}, timeout=300)
+        expect(not error and "Baseline (no write)" in text and re.search(r"With the writes: \d+ frames", text),
+               short(text, 400))
+        expect("HUNG" not in text, short(text, 400))
+        for index, block in enumerate(b for b in result.get("content", []) if b.get("type") == "image"):
+            if out_dir:
+                os.makedirs(out_dir, exist_ok=True)
+                with open(os.path.join(out_dir, f"test_memory_write-{index}.png"), "wb") as file:
+                    file.write(base64.b64decode(block["data"]))
+        expect(read_word(SCRATCH) == old, "the reference did not put the word back")
+        return short(text.split("\n")[2], 120)
+
+    def restore():
+        error, text, _ = client.call("resume" if not was_paused else "pause")
+        expect(not error, short(text))
+        return "left " + ("paused" if was_paused else "running")
+
+    for name, function in (("read_memory", reads),
+                           ("write_memory, dump_struct compare", writes_and_dumps),
+                           ("find_pointer_paths, path read, check", pointer_path),
+                           ("cheat_search", search),
+                           ("set_temporary_code, watch_memory, list_codes", temporary_code_and_watch),
+                           ("test_memory_write", experiment),
+                           ("restore the pause state", restore)):
+        checks.run(name, function)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, default=7364)
     parser.add_argument("--token", default="")
     parser.add_argument("--game", action="store_true", help="also run the checks that need a running game")
     parser.add_argument("--vr", action="store_true", help="also run the checks that need a VR session (implies --game)")
+    parser.add_argument("--memory", action="store_true", help="also run the memory and code checks (implies --game)")
     parser.add_argument("--out", default="", help="directory for the screenshots")
     args = parser.parse_args()
 
@@ -484,10 +629,12 @@ def main():
         print("The server wants a token (Settings > VR > Agent Server > Token): pass it with --token.")
         return 2
     protocol_checks(client, checks)
-    if args.game or args.vr:
+    if args.game or args.vr or args.memory:
         game_checks(client, checks, args.out)
     if args.vr:
         vr_checks(client, checks, args.out)
+    if args.memory:
+        memory_checks(client, checks, args.out)
     print(f"{checks.passed} passed, {checks.failed} failed")
     return 1 if checks.failed else 0
 

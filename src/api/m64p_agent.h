@@ -91,6 +91,37 @@ typedef m64p_error (*ptr_Agent_SetPad)(int control_id, int active, uint32_t keys
 EXPORT m64p_error CALL Agent_SetPad(int control_id, int active, uint32_t keys);
 #endif
 
+/* ---- RDRAM ---- */
+
+typedef struct {
+    unsigned int size;      /* sizeof(m64p_agent_memory_info), set by the caller */
+    uint32_t rdram_size;    /* bytes: 0x400000, or 0x800000 with the Expansion Pak */
+    uint32_t entry_point;   /* the ROM header's boot address, where the boot code
+                             * copies the first megabyte of the game's code */
+} m64p_agent_memory_info;
+
+/* Any thread; M64ERR_INVALID_STATE without a game. */
+typedef m64p_error (*ptr_Agent_GetMemoryInfo)(m64p_agent_memory_info *info);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_GetMemoryInfo(m64p_agent_memory_info *info);
+#endif
+
+/* Copies `size` bytes of RDRAM from physical address `address` (KSEG0
+ * 0x80000000 and KSEG1 0xA0000000 are the same memory), in the N64's byte
+ * order (big-endian). Emulation thread: the copy is of one moment. */
+typedef m64p_error (*ptr_Agent_ReadMemory)(uint32_t address, void *bytes, size_t size);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_ReadMemory(uint32_t address, void *bytes, size_t size);
+#endif
+
+/* Writes `size` bytes in the N64's byte order to RDRAM at physical address
+ * `address`, and invalidates the recompiled code there (through KSEG0 and
+ * KSEG1), as the cheat engine does. Emulation thread. */
+typedef m64p_error (*ptr_Agent_WriteMemory)(uint32_t address, const void *bytes, size_t size);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_WriteMemory(uint32_t address, const void *bytes, size_t size);
+#endif
+
 /* ---- VR (a core built with VR; the others return M64ERR_UNSUPPORTED) ---- */
 
 /* A head pose relative to home: rotation yaw, then pitch, then roll. */

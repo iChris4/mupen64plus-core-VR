@@ -9,8 +9,8 @@ Milestones:
 - A1: the server, emulation control, screenshots of RMG's window, the log.
 - A2: VR settings, the agent's head and VR controllers, the N64 controller, screenshots of each
   eye.
-- **A3 (this version):** GLideN64 draw captures, previews and element rules.
-- A4: RDRAM reads and writes, memory search, GameShark codes.
+- A3: GLideN64 draw captures, previews and element rules.
+- **A4 (this version):** RDRAM reads and writes, memory search, GameShark codes.
 - A5: debugger work (breakpoints, traces), designed after A4.
 
 ## Setup
@@ -73,6 +73,8 @@ SSE), and the server keeps no sessions. Both protocol eras:
 | Draws (A3) | `capture_frame` (1 to 60 game frames; steps them when paused), `frame_summary`, `list_elements` (the draws grouped by signature, `e<n>`), `list_draws` (`f<frame>#<index>`; filters, pages), `get_draw` |
 | Previews (A3) | `set_preview` (`skip` hides the selected draws, `isolate` all the others; by elements, draws, textures, combiners or kinds), `clear_preview` |
 | Element rules (A3) | `list_element_rules` (`r<n>`), `set_element_rule`, `remove_element_rule`, `save_element_rules`, `discard_element_rules` |
+| Memory (A4) | `read_memory` (an address or a path `[[base]+o1]+o2`; u8 to f64, string), `write_memory` (once; shows what it replaced), `dump_struct` (each word's likely meaning; `label`, `compare_to`), `find_pointer_paths` (`check` keeps the paths that still lead to the object), `watch_memory` (up to 16 addresses at every VI), `cheat_search` (`new`, `next`, `results`) |
+| Codes (A4) | `list_codes`, `add_code`, `set_code_enabled`, `remove_code` (the user's GameShark codes, as RMG's Cheats dialog), `set_temporary_code` (the core's cheat engine only), `test_memory_write` (with and without writes, from a reference savestate) |
 
 ## How it is built
 
@@ -179,7 +181,14 @@ bottom-up from OpenGL; RMG-Core flips them.
   thread-safe, so the settings tools run on RMG's UI thread (`FrontendActions::post`,
   `RunOnUiThread`). A game key is unset by deleting it (`CoreSettingsDeleteKey`): for the camera
   keys, presence alone is an override. The agent's changes stay in memory until
-  `save_vr_settings`; `reset_vr_settings` puts back the values they replaced.
+  `save_vr_settings`; `reset_vr_settings` puts back the values they replaced, and so does
+  stopping the server.
+- **RMG's own saves.** RMG writes the whole config file at each game start, when it closes, and
+  from its dialogs. A save hook in RMG-Core (`CoreSettingsSetSaveHook`) runs around each save:
+  before it, the server writes the replaced values back for the settings it changed (so they
+  reach the file as they were), and after it, writes its values again. A setting whose value
+  is no longer the agent's was changed by the user (in a dialog): it is theirs, and the server
+  forgets it.
 
 ### Draws and element rules (A3)
 
@@ -219,6 +228,52 @@ mode: `0x4000000000000000`; a frame buffer as texture: `0xFB...` with its size).
 - **What the headset shows.** Previews and rules apply to the next draws; the tools wait for a
   picture drawn after the change as the VR tools do (`ShowVRChange`).
 
+### Memory and codes (A4)
+
+- **Core functions** (`api/m64p_agent.h`): `Agent_GetMemoryInfo` (RDRAM size, the ROM header's
+  entry point), `Agent_ReadMemory` and `Agent_WriteMemory` (physical addresses, big-endian
+  bytes, emulation thread). RDRAM holds the N64's words as host words, so bytes go through `S8`;
+  a write invalidates the recompiled code at its KSEG0 and KSEG1 addresses, as the cheat engine
+  does.
+- **Addresses.** KSEG0 (`0x80000000`), KSEG1 (`0xA0000000`) or physical; TLB-mapped segments are
+  not translated. A pointer is a KSEG0 or KSEG1 address inside RDRAM.
+- **Pointer paths** (`Agent/PointerScan.*`, DolphinXR's `PointerScan` on big-endian RDRAM): a
+  breadth-first search from the target over an index of every aligned pointer, sorted by
+  value. Paths start in the game's fixed data. Games built with libultra clear their bss in the
+  entry code (`entry.s`: `t0` = start, `t1` = size, set with `lui`/`addiu`/`ori`, then a
+  `bnez t1` loop): the decoder runs the instructions before the loop, giving the boot segment
+  `[entry, bss)` and the bss. Otherwise, the megabyte the boot code copies from the ROM. A boot
+  segment under 256 KB is a loader (Ocarina of Time's is 43 KB and loads its code segment at
+  `800110A0`): the result says to give `static_ranges` for the main code.
+  `static_ranges` overrides both. Code and data share the boot segment, so code is searched too
+  (an `lb` from `$v0` can look like a pointer); `check` in another state removes such chance
+  paths.
+- **Searches on copies.** `find_pointer_paths`, `check` and `cheat_search` copy RDRAM in one
+  emulation-thread job (8 MB takes a few milliseconds), then work on the copy. A cheat search
+  keeps the candidate addresses and the copy of its last search; before the first filter it
+  keeps every position without listing them.
+- **Every VI.** `EmuThread::SetViHook` calls a function after each VI (not while paused):
+  `watch_memory` samples there.
+- **GameShark codes.** The user's codes go through RMG-Core's `Cheats` on the UI thread, as the
+  Cheats dialog does: the user file `Cheats-User/<CRC1>-<CRC2>-<country>.cht`, the enabled state
+  and option in the settings (`<MD5> Cheats`), saved with `CoreSettingsSave`, then
+  `CoreApplyCheats`. RMG-Core writes the user file from its last loaded copy of the files, so
+  `add_code` and `remove_code` load them again first; for a game without any cheat file, that
+  copy may be another game's, and `CoreApplyCheats` empties it. `CoreApplyCheats` re-creates
+  every enabled code in the core, which then forgets what they replaced: a code disabled after
+  such an apply leaves its values in memory (load a savestate for a clean state).
+- **Temporary codes** (`CoreAgentSetCheat`, the core's `CoreAddCheat`/`CoreCheatEnabled`) live
+  in the core's cheat engine only: it writes them at each VI and, disabled, puts back what its
+  80/81 codes replaced. Each change gets a new name in the core, so the old codes restore before
+  the new ones save the values they replace. RMG's `CoreApplyCheats` leaves them alone; they end
+  with the game, and the server turns them off when it stops.
+- **`test_memory_write`** converts writes to 80/81 codes (a word is two 81 codes) and runs them
+  as a temporary code; `every_vi=false` writes once instead. Each run (the baseline, then the
+  writes) loads the reference savestate paused, applies, resumes (turbo by default), settles,
+  measures frames per VI on the frame counter (hung after `hang_ms` without a new frame), counts
+  the draws of one frame with a one-frame capture in a VR session, and takes a screenshot. Then
+  the code is disabled and the reference loaded again.
+
 ## Checks
 
 `tools/vr/agent_check.py` (standard library) runs against a running RMG:
@@ -234,4 +289,8 @@ mode: `0x4000000000000000`; a frame buffer as texture: `0xFB...` with its size).
   `set_vr_pose` read back and cleared, `recenter_vr`, VR settings changed, a game key unset and
   all put back (nothing saved), `set_vr_controls`, a two-frame capture with `list_elements`,
   `list_draws` and `get_draw`, an isolate preview, an element rule set, listed and discarded
-  (nothing saved), and `press_input`.
+  (nothing saved), and `press_input`;
+- with `--memory` (a game running): `read_memory` and a path read, `write_memory` written and
+  put back, `dump_struct` with `compare_to`, `find_pointer_paths` and its `check`, `watch_memory`,
+  a `cheat_search` narrowed to a known word, `set_temporary_code` holding a value and turned off,
+  `list_codes`, and `test_memory_write` from the agent savestate `agent-check`.
