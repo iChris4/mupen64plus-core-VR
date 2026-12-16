@@ -65,6 +65,12 @@ typedef struct {
     unsigned int size;      /* sizeof(m64p_agent_counters), set by the caller */
     uint64_t vis;           /* vertical interrupts since the core started */
     uint64_t frames;        /* frames the video plugin presented (new_frame) */
+    uint64_t loads;         /* savestates loaded and resets asked for since the core
+                             * started: emulation went somewhere else then */
+    uint64_t saves;         /* savestates saved since the core started (the state is
+                             * taken on the emulation thread: the next controller
+                             * command comes after it). Callers that set the size
+                             * without loads and saves get the other fields. */
 } m64p_agent_counters;
 
 /* Any thread. */
@@ -91,6 +97,31 @@ EXPORT m64p_error CALL Agent_ReadScreen(void *pixels, int *width, int *height);
 typedef m64p_error (*ptr_Agent_SetPad)(int control_id, int active, uint32_t keys);
 #if defined(M64P_CORE_PROTOTYPES)
 EXPORT m64p_error CALL Agent_SetPad(int control_id, int active, uint32_t keys);
+#endif
+
+/* One controller command of the game (status, read, pak access): what
+ * controller control_id (0 to 3) answers, after the input plugin, the VR
+ * controllers and the agent's controller (Agent_SetPad). */
+typedef struct {
+    unsigned int size;      /* sizeof(m64p_agent_input) */
+    int control_id;
+    uint32_t keys;          /* BUTTONS layout (see Agent_SetPad) */
+    int plugged;            /* a controller answers; 0: the game finds none */
+    uint64_t vi;            /* Agent_GetCounters' vis now */
+    uint64_t loads;         /* Agent_GetCounters' loads now */
+    uint64_t saves;         /* Agent_GetCounters' saves now */
+} m64p_agent_input;
+
+/* Called on the emulation thread at each controller command, before the
+ * core reads the pak switch buttons; it may change keys and plugged (an issue
+ * report records the input and plays it back). Not called during netplay. */
+typedef void (*m64p_agent_input_hook)(void *context, m64p_agent_input *input);
+
+/* Sets the hook, or removes it with NULL. Once this returns, the previous
+ * hook is neither running nor called again. Any thread but the hook's. */
+typedef m64p_error (*ptr_Agent_SetInputHook)(m64p_agent_input_hook hook, void *context);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_SetInputHook(m64p_agent_input_hook hook, void *context);
 #endif
 
 /* ---- RDRAM ---- */
@@ -469,6 +500,16 @@ typedef struct {
 typedef m64p_error (*ptr_Agent_ReadEye)(int eye, void *pixels, size_t size, m64p_agent_eye_info *info);
 #if defined(M64P_CORE_PROTOTYPES)
 EXPORT m64p_error CALL Agent_ReadEye(int eye, void *pixels, size_t size, m64p_agent_eye_info *info);
+#endif
+
+/* Agent_ReadEye with the picture scaled down on the GPU to at most max_width
+ * pixels wide, its aspect kept (never scaled up; 0 or less: as is), so that
+ * little is read back: info gives the size read. Emulation thread. */
+typedef m64p_error (*ptr_Agent_ReadEyeScaled)(int eye, int max_width, void *pixels, size_t size,
+                                              m64p_agent_eye_info *info);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_ReadEyeScaled(int eye, int max_width, void *pixels, size_t size,
+                                           m64p_agent_eye_info *info);
 #endif
 
 #ifdef __cplusplus

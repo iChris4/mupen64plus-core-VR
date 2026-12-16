@@ -27,8 +27,10 @@ function unchanged and with an infinite loop (each run loads "agent-check"; noth
 measure_frame_rate; the CPU emulator is back to the game's at the end. With --reports (implies
 --game): create_report with a point and a box pin (the files, the pins' draws in a VR session's
 immersive picture), list_reports, get_report, set_report_status twice, and load_report, whose
-picture must equal the report's; the report is deleted at the end (it loads the report's savestate:
-the game is back a few frames). --out DIR writes the screenshots there.
+picture must equal the report's; then record_report with press_input, create_report recording=true
+(its frames drawn, a pin on frame 5), play_report to the end (every command at its VI) and to
+frame 5. The reports are deleted at the end (they load their savestates: the game is back a few
+seconds). --out DIR writes the screenshots there.
 """
 
 import argparse
@@ -896,7 +898,9 @@ def report_checks(client, checks, out_dir):
         report = read_json()
         expect(report.get("schema") == 1 and report.get("title") == title, short(json.dumps(report)))
         expect(len(report.get("pins", [])) == 2 and report["pins"][1].get("box"), "pins")
-        expect(report.get("frames_to_picture", -1) >= 1, f"frames_to_picture {report.get('frames_to_picture')}")
+        # in VR the picture is shown frames after the savestate; outside VR it is the savestate's own
+        expect(report.get("frames_to_picture", -1) >= (1 if state["vr"] else 0),
+               f"frames_to_picture {report.get('frames_to_picture')}")
         return f"frames_to_picture {report['frames_to_picture']}, pin 1 draw {report['pins'][0].get('draw')}"
 
     def listed():
@@ -961,8 +965,93 @@ def report_checks(client, checks, out_dir):
         checks.run("set_report_status", status)
         checks.run("load_report gives the report's picture", load)
     checks.run("delete the check's report", delete)
+    recording_checks(client, checks)
     if not was_paused:
         client.call("resume")
+
+
+def recording_checks(client, checks):
+    """R2: record_report, press_input, create_report recording=true (its frames drawn, a pin on a frame),
+    play_report to the end (every command at its VI) and to a frame; the report is deleted at the end."""
+    title = "agent_check recording"
+    state = {}
+
+    def call(tool, arguments=None, timeout=120):
+        error, text, result = client.call(tool, arguments, timeout=timeout)
+        expect(not error, f"{tool}: {short(text, 300)}")
+        return text, result
+
+    def read_json(name):
+        with open(os.path.join(state["folder"], name), encoding="utf-8") as file:
+            return json.load(file)
+
+    def record():
+        call("record_report", {"action": "cancel"})
+        text, _ = call("record_report", {"action": "start"}, timeout=60)
+        expect("Recording from a new savestate" in text, short(text))
+        steps = [{"stick": {"x": 0, "y": 1}, "frames": 40}, {"press": ["A"], "frames": 6}, {"frames": 20},
+                 {"stick": {"x": 1, "y": 0}, "frames": 30}]
+        call("press_input", {"steps": steps, "screenshot": False}, timeout=60)
+        text, _ = call("record_report")
+        expect("Recording:" in text, short(text))
+        return text.splitlines()[0]
+
+    def create():
+        pins = [{"u": 0.5, "v": 0.5, "frame": 5, "note": "a recording frame"}]
+        text, _ = call("create_report", {"title": title, "recording": True, "pins": pins, "max_width": 320},
+                       timeout=300)
+        match = re.search(r"^Saved (.+?)\. Emulation", text, re.M)
+        expect(match, short(text))
+        state["folder"] = match.group(1)
+        for name in ("recording/start.sav", "recording/inputs.jsonl", "recording/info.json",
+                     "recording/frames/frames.jsonl", "recording/frames/info.json", "recording/frames/000005.jpg",
+                     "pins/frame-000005.png", "state.sav"):
+            expect(os.path.isfile(os.path.join(state["folder"], name)), f"no {name}")
+        report = read_json("report.json")
+        expect(report.get("has_recording") and report["pins"][0].get("frame") == 5, short(json.dumps(report)))
+        frames = read_json("recording/frames/info.json")
+        expect(frames.get("complete") and frames.get("frames", 0) >= 6 and frames.get("max_drift_vis") == 0,
+               short(json.dumps(frames)))
+        return f"{frames['frames']} frames"
+
+    def listed():
+        text, _ = call("list_reports")
+        for line in text.splitlines():
+            if line.rstrip().endswith(state["folder"]):
+                state["number"] = line.split(".")[0]
+                expect("recording" in line, line)
+        expect("number" in state, "not listed")
+        return f"number {state['number']}"
+
+    def play():
+        text, _ = call("play_report", {"report": state["number"]}, timeout=180)
+        expect("to its end" in text and "exactly as recorded" in text, short(text))
+        return short(text.splitlines()[0], 100)
+
+    def play_to_frame():
+        text, _ = call("play_report", {"report": state["number"], "frame": 5}, timeout=120)
+        expect("to its frame 5 and paused" in text, short(text))
+        return "paused on frame 5"
+
+    def delete():
+        folder = state["folder"]
+        shutil.rmtree(folder)
+        game = os.path.dirname(folder)
+        if not os.listdir(game):
+            os.rmdir(game)
+        call("list_reports")
+        return "deleted"
+
+    checks.run("record_report and press_input", record)
+    checks.run("create_report recording=true", create)
+    if "folder" not in state:
+        call("record_report", {"action": "cancel"})
+        return
+    checks.run("list_reports shows the recording", listed)
+    if "number" in state:
+        checks.run("play_report to the end", play)
+        checks.run("play_report frame=5", play_to_frame)
+    checks.run("delete the recording's report", delete)
 
 
 def main():

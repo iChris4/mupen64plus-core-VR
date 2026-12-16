@@ -428,3 +428,39 @@ EXPORT m64p_error CALL Agent_ReadEye(int eye, void *pixels, size_t size, m64p_ag
     free(whole);
     return ok ? M64ERR_SUCCESS : M64ERR_SYSTEM_FAIL;
 }
+
+EXPORT m64p_error CALL Agent_ReadEyeScaled(int eye, int max_width, void *pixels, size_t size,
+                                           m64p_agent_eye_info *info)
+{
+    const m64p_vr_rect *rect;
+    unsigned int width, height;
+    int source;
+
+    if (eye < 0 || eye > 1 || info == NULL || info->size < sizeof(m64p_agent_eye_info))
+        return M64ERR_INPUT_ASSERT;
+    if (!agent_in_tick())
+        return M64ERR_INVALID_STATE;
+    if (!l_eyes.valid)
+        return M64ERR_NOT_INIT;
+    rect = &l_eyes.rect[eye];
+    if (max_width <= 0 || max_width >= rect->width || rect->height <= 0)
+        return Agent_ReadEye(eye, pixels, size, info);
+
+    source = l_eyes.source[eye];
+    width = (unsigned int) max_width;
+    height = (unsigned int) (((uint64_t) rect->height * width + (unsigned int) rect->width / 2) / (unsigned int) rect->width);
+    if (height == 0)
+        height = 1;
+    info->size = sizeof(m64p_agent_eye_info);
+    info->width = (int) width;
+    info->height = (int) height;
+    info->layer = l_eyes.layer;
+    info->picture = l_eyes.picture;
+    if (pixels == NULL)
+        return M64ERR_SUCCESS;
+    if (size < (size_t) width * height * 4)
+        return M64ERR_INPUT_INVALID;
+    return vr_gl_read_rgba_scaled(l_eyes.copy[source], l_eyes.width[source], l_eyes.height[source],
+                                  rect->x, rect->y, rect->width, rect->height, width, height, pixels)
+        ? M64ERR_SUCCESS : M64ERR_SYSTEM_FAIL;
+}

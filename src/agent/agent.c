@@ -20,6 +20,9 @@
  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
 #define M64P_CORE_PROTOTYPES 1
+#include <stddef.h>
+#include <string.h>
+
 #ifdef USE_SDL3
 #include <SDL3/SDL.h>
 typedef SDL_Mutex agent_mutex;
@@ -53,6 +56,14 @@ static int l_point = -1;
 static agent_mutex *l_count_lock = NULL;
 static uint64_t l_vis = 0;
 static uint64_t l_frames = 0;
+static uint64_t l_loads = 0;
+static uint64_t l_saves = 0;
+
+/* The input hook (Agent_SetInputHook) as the tick: set from any thread,
+ * called on the emulation thread under its lock. */
+static agent_mutex *l_input_lock = NULL;
+static m64p_agent_input_hook l_input_hook = NULL;
+static void *l_input_context = NULL;
 
 /* The agent's N64 controllers (Agent_SetPad), under l_count_lock. */
 #define AGENT_PADS 4
@@ -71,7 +82,9 @@ static int make_locks(void)
         l_tick_lock = SDL_CreateMutex();
     if (l_count_lock == NULL)
         l_count_lock = SDL_CreateMutex();
-    return l_tick_lock != NULL && l_count_lock != NULL;
+    if (l_input_lock == NULL)
+        l_input_lock = SDL_CreateMutex();
+    return l_tick_lock != NULL && l_count_lock != NULL && l_input_lock != NULL;
 }
 
 static void count(uint64_t *counter)
@@ -167,18 +180,72 @@ EXPORT m64p_error CALL Agent_SetTick(m64p_agent_tick tick, void *context)
 
 EXPORT m64p_error CALL Agent_GetCounters(m64p_agent_counters *counters)
 {
-    if (counters == NULL || counters->size < sizeof(m64p_agent_counters))
+    /* the first version had neither loads nor saves */
+    const int all = counters != NULL && counters->size >= sizeof(m64p_agent_counters);
+    if (counters == NULL || counters->size < offsetof(m64p_agent_counters, loads))
         return M64ERR_INPUT_ASSERT;
+    counters->vis = 0;
+    counters->frames = 0;
+    if (all)
+        counters->loads = counters->saves = 0;
     if (l_count_lock == NULL)
-    {
-        counters->vis = 0;
-        counters->frames = 0;
         return M64ERR_SUCCESS;
-    }
     SDL_LockMutex(l_count_lock);
     counters->vis = l_vis;
     counters->frames = l_frames;
+    if (all)
+    {
+        counters->loads = l_loads;
+        counters->saves = l_saves;
+    }
     SDL_UnlockMutex(l_count_lock);
+    return M64ERR_SUCCESS;
+}
+
+void agent_state_loaded(void)
+{
+    count(&l_loads);
+}
+
+void agent_state_saved(void)
+{
+    count(&l_saves);
+}
+
+void agent_input(int control_id, uint32_t *keys, int *plugged)
+{
+    m64p_agent_input input;
+
+    if (l_input_lock == NULL)
+        return;
+    SDL_LockMutex(l_input_lock);
+    if (l_input_hook != NULL)
+    {
+        memset(&input, 0, sizeof(input));
+        input.size = sizeof(input);
+        input.control_id = control_id;
+        input.keys = *keys;
+        input.plugged = *plugged != 0;
+        SDL_LockMutex(l_count_lock);
+        input.vi = l_vis;
+        input.loads = l_loads;
+        input.saves = l_saves;
+        SDL_UnlockMutex(l_count_lock);
+        l_input_hook(l_input_context, &input);
+        *keys = input.keys;
+        *plugged = input.plugged != 0;
+    }
+    SDL_UnlockMutex(l_input_lock);
+}
+
+EXPORT m64p_error CALL Agent_SetInputHook(m64p_agent_input_hook hook, void *context)
+{
+    if (!make_locks())
+        return M64ERR_NO_MEMORY;
+    SDL_LockMutex(l_input_lock);
+    l_input_hook = hook;
+    l_input_context = hook != NULL ? context : NULL;
+    SDL_UnlockMutex(l_input_lock);
     return M64ERR_SUCCESS;
 }
 

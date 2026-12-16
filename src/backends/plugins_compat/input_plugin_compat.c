@@ -93,9 +93,17 @@ static m64p_error input_plugin_get_input(void* opaque, uint32_t* input_)
      * plugin found no device for it */
     if (!netplay_is_init()) {
         uint32_t value = keys.Value;
+        int plugged;
         vr_controllers = vr_controller_merge(cin_compat->control_id, &value);
         vr_controllers |= agent_controller_merge(cin_compat->control_id, &value);
+        /* what the game gets, for an issue report's recording or playback */
+        plugged = Controls[cin_compat->control_id].Present || vr_controllers;
+        agent_input(cin_compat->control_id, &value, &plugged);
+        if (!plugged) {
+            return M64ERR_SYSTEM_FAIL;
+        }
         keys.Value = value;
+        vr_controllers = 1;
     }
 
     /* return an error if controller is not plugged */

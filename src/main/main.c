@@ -905,6 +905,9 @@ int main_volume_get_muted(void)
 
 m64p_error main_reset(int do_hard_reset)
 {
+    /* the agent's input recordings stop there (agent/agent.c) */
+    agent_state_loaded();
+
     if (do_hard_reset) {
         hard_reset_device(&g_dev);
     }

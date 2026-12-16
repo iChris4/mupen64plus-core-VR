@@ -13,8 +13,9 @@ Milestones:
 - A4: RDRAM reads and writes, memory search, GameShark codes.
 - A5: the core's debugger (breakpoints, watchpoints, steps, registers), traces and a call
   profile, code patches measured against a baseline, the frame rate.
-- **R1 (this version):** issue reports (System > Issue Report, F6) and their tools; see
-  `Issue-Report.md`.
+- R1: issue reports (System > Issue Report, F6) and their tools; see `Issue-Report.md`.
+- **R2 (this version):** Record Issue (Shift+F6): the controllers' input recorded from a savestate,
+  played back, drawn frame by frame; see `Issue-Report.md`.
 
 ## Setup
 
@@ -82,7 +83,7 @@ SSE), and the server keeps no sessions. Both protocol eras:
 | Debugger (A5) | `set_breakpoint` (an address or path; a register condition; `on_return` stops after each return of the function; `log_only` records without stopping), `set_watchpoint` (reads and/or writes of 1 to 8 bytes; a condition on the value), `remove_breakpoint`, `list_breakpoints`, `continue` (runs until the next stop, with a timeout), `step_instruction`, `break_now`, `get_registers`, `set_register`, `get_callstack` (a guess: ra and return addresses found on the stack), `disassemble` (a count, code before, or `whole_function`: returns, calls, float compares, places setting v0 to 0/1) |
 | Traces (A5) | `trace_function` (calls per VI and frame, callers, a0-a3 histograms, v0 and f0 at return), `trace_memory` (accesses grouped by instruction, with values), `profile_functions` (every function called, per VI, with its shape: where a culling hunt starts) |
 | Experiments (A5) | `test_patches` (up to 12 code patches: `return_0`, `return_1`, `return_void`, `nop`, `branch_always`, `branch_never` or raw words, each run from a reference savestate against a baseline: frames per VI, hangs, draws of one frame, screenshots; nothing stays), `save_patch_as_code` (81 lines in the user's cheat file; asks first), `measure_frame_rate` |
-| Issue reports (R1) | `list_reports`, `get_report`, `load_report` (the report's savestate stepped to its picture; `pose`; its capture becomes the last one), `create_report` (notes and pins; each pin finds its draw and element), `set_report_status` (open, fix ready, confirmed, still there). See `Issue-Report.md`. |
+| Issue reports (R1, R2) | `list_reports`, `get_report`, `load_report` (the report's savestate stepped to its picture; `pose`; its capture becomes the last one), `create_report` (notes and pins; each pin finds its draw and element; `recording=true` saves a recording), `set_report_status` (open, fix ready, confirmed, still there); R2: `record_report` (start, cancel, status), `play_report` (to the end with the drift, or `frame=N`), `render_report_frames`. See `Issue-Report.md`. |
 
 ## How it is built
 
@@ -403,4 +404,6 @@ mode: `0x4000000000000000`; a frame buffer as texture: `0xFB...` with its size).
 - with `--reports` (a game running): `create_report` with a point and a box pin (its files; in a
   VR session's immersive picture the draw maps and a pin's draw), report.json, `list_reports` and
   index.md, `get_report`, `set_report_status` twice, `load_report` (its picture must equal the
-  report's), then the report deleted and gone from index.md.
+  report's), then the report deleted and gone from index.md; then `record_report` with
+  `press_input`, `create_report recording=true` (frames drawn, a pin on frame 5), `play_report`
+  to the end (drift 0) and to frame 5, and that report deleted.

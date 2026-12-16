@@ -200,6 +200,12 @@ int vr_gl_sim_write_bmp(uint32_t name, unsigned int width, unsigned int height, 
 int vr_gl_copy_image(uint32_t source, uint32_t *copy, unsigned int *copy_width, unsigned int *copy_height,
                      unsigned int width, unsigned int height);
 int vr_gl_read_rgba(uint32_t texture, void *pixels);
+/* The area (x, y, width, height; GL's bottom-up rows) of a texture of
+ * texture_width x texture_height, scaled down on the GPU to out_width x
+ * out_height and read as RGBA rows bottom-up. */
+int vr_gl_read_rgba_scaled(uint32_t texture, unsigned int texture_width, unsigned int texture_height,
+                           int x, int y, int width, int height,
+                           unsigned int out_width, unsigned int out_height, void *pixels);
 
 /* vr_sim.c */
 int vr_sim_requested(void);

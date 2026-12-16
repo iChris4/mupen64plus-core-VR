@@ -106,3 +106,10 @@ EXPORT m64p_error CALL Agent_ReadEye(int eye, void *pixels, size_t size, m64p_ag
     (void) eye; (void) pixels; (void) size; (void) info;
     return M64ERR_UNSUPPORTED;
 }
+
+EXPORT m64p_error CALL Agent_ReadEyeScaled(int eye, int max_width, void *pixels, size_t size,
+                                           m64p_agent_eye_info *info)
+{
+    (void) eye; (void) max_width; (void) pixels; (void) size; (void) info;
+    return M64ERR_UNSUPPORTED;
+}
