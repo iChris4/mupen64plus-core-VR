@@ -12,7 +12,8 @@ savestate "agent-check" (written and loaded). The game is left paused or running
 With --vr (implies --game; a VR session must show pictures, the simulated headset will do):
 eye screenshots, the agent's head pose and VR controls, recenter, VR settings changed in
 memory and put back (nothing is saved), the draw capture, a preview and an element rule set
-and discarded (nothing is saved; needs RMG-VR's GLideN64 and a game frame with 3D), and N64
+(also with a depth compare filter) and discarded (nothing is saved; needs RMG-VR's GLideN64 and a
+game frame with 3D), and N64
 controller input (press_input moves the game: load a savestate afterwards). With --memory
 (implies --game): RDRAM reads (osMemSize at 80000318, through KSEG0, KSEG1 and physical
 addresses), writes, dumps, a pointer path, watch_memory, cheat_search, a temporary code and
@@ -23,8 +24,11 @@ trace_function on a function the game calls every frame, a breakpoint there (reg
 call stack, savestates refused, a stop after its return), a watchpoint and trace_memory on a
 counter the game writes every frame (found with cheat_search), break_now, test_patches with the
 function unchanged and with an infinite loop (each run loads "agent-check"; nothing stays), and
-measure_frame_rate; the CPU emulator is back to the game's at the end. --out DIR writes the
-screenshots there.
+measure_frame_rate; the CPU emulator is back to the game's at the end. With --reports (implies
+--game): create_report with a point and a box pin (the files, the pins' draws in a VR session's
+immersive picture), list_reports, get_report, set_report_status twice, and load_report, whose
+picture must equal the report's; the report is deleted at the end (it loads the report's savestate:
+the game is back a few frames). --out DIR writes the screenshots there.
 """
 
 import argparse
@@ -33,9 +37,11 @@ import http.client
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
+import zlib
 
 MODERN = "2026-07-28"
 LEGACY = "2025-06-18"
@@ -431,6 +437,8 @@ def vr_checks(client, checks, out_dir):
         frame, index = draw[1:].split("#")
         error, text, _ = client.call("get_draw", {"frame": int(frame), "index": int(index)})
         expect(not error and f"element {free[0]}" in text and "Rules for it" in text, short(text))
+        depth = "on" if "(depth compare on)" in text else "off"
+        expect(f"(depth compare {depth})" in text, short(text))
         error, text, result = client.call("set_preview", {"mode": "isolate", "elements": [free[0]]})
         expect(not error and "shows it now" in text, short(text))
         error, text, result = client.call("screenshot", {"eyes": "left", "max_width": 320})
@@ -439,8 +447,18 @@ def vr_checks(client, checks, out_dir):
         expect(not error, short(text))
         error, text, _ = client.call("set_element_rule", {"element": free[0], "placement": "hidden"})
         expect(not error and "-> hidden" in text and "unsaved agent edit" in text, short(text))
+        # A depth filter: the element's own depth compare keeps it, the other leaves no draw
+        error, text, _ = client.call("set_element_rule",
+                                     {"element": free[0], "placement": "hidden", "depth_compare": depth})
+        expect(not error and f"depth compare {depth} -> hidden" in text and
+               re.search(rf"capture \d+: (e\d+ )*{free[0]}\b", text), short(text))
+        other = "off" if depth == "on" else "on"
+        error, text, _ = client.call("set_element_rule",
+                                     {"element": free[0], "placement": "hidden", "depth_compare": other})
+        expect(not error and f"depth compare {other} -> hidden" in text and "no element of capture" in text,
+               short(text))
         error, text, _ = client.call("list_element_rules")
-        expect(not error and "[unsaved edit]" in text, short(text))
+        expect(not error and "[unsaved edit]" in text and f"depth compare {other}" in text, short(text))
         error, text, _ = client.call("discard_element_rules")
         expect(not error and "Dropped 1 unsaved" in text, short(text))
         error, text, _ = client.call("list_element_rules")
@@ -775,6 +793,178 @@ def debug_checks(client, checks):
     client.call("remove_breakpoint", {"all": True})
 
 
+def decode_png(data):
+    """(width, height, channels, rows) of an 8-bit RGB or RGBA PNG without interlacing."""
+    expect(data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG")
+    position, idat, width, height, channels = 8, bytearray(), 0, 0, 3
+    while position + 8 <= len(data):
+        length = int.from_bytes(data[position:position + 4], "big")
+        kind = data[position + 4:position + 8]
+        body = data[position + 8:position + 8 + length]
+        position += 12 + length
+        if kind == b"IHDR":
+            width, height = int.from_bytes(body[0:4], "big"), int.from_bytes(body[4:8], "big")
+            expect(body[8] == 8 and body[9] in (2, 6) and body[12] == 0, f"PNG type {body[8]}/{body[9]}/{body[12]}")
+            channels = 3 if body[9] == 2 else 4
+        elif kind == b"IDAT":
+            idat += body
+        elif kind == b"IEND":
+            break
+    raw = zlib.decompress(bytes(idat))
+    stride = width * channels
+    rows, previous, at = [], bytearray(stride), 0
+    for _ in range(height):
+        kind, line = raw[at], bytearray(raw[at + 1:at + 1 + stride])
+        at += 1 + stride
+        for x in range(stride):
+            left = line[x - channels] if x >= channels else 0
+            if kind == 1:
+                line[x] = (line[x] + left) & 255
+            elif kind == 2:
+                line[x] = (line[x] + previous[x]) & 255
+            elif kind == 3:
+                line[x] = (line[x] + ((left + previous[x]) >> 1)) & 255
+            elif kind == 4:
+                up, corner = previous[x], previous[x - channels] if x >= channels else 0
+                p = left + up - corner
+                pa, pb, pc = abs(p - left), abs(p - up), abs(p - corner)
+                line[x] = (line[x] + (left if pa <= pb and pa <= pc else up if pb <= pc else corner)) & 255
+        rows.append(line)
+        previous = line
+    return width, height, channels, rows
+
+
+def png_images(result):
+    return [base64.b64decode(block["data"]) for block in result.get("content", []) if block.get("type") == "image"]
+
+
+def picture_difference(a, b, a_x=0):
+    """The largest channel difference between picture b and the part of picture a that starts at column a_x."""
+    aw, ah, ac, arows = a
+    bw, bh, bc, brows = b
+    expect(ah == bh and a_x + bw <= aw, f"sizes {aw}x{ah} and {bw}x{bh}")
+    largest = 0
+    for y in range(bh):
+        ra, rb = arows[y], brows[y]
+        for x in range(bw):
+            for c in range(3):
+                largest = max(largest, abs(ra[(a_x + x) * ac + c] - rb[x * bc + c]))
+    return largest
+
+
+def report_checks(client, checks, out_dir):
+    error, text, result = client.call("get_status")
+    structured = structured_of(result)
+    if not structured.get("running"):
+        print("SKIP report checks: no game is running")
+        return
+    was_paused = structured.get("paused")
+    title = "agent_check report"
+    state = {}
+
+    def call(tool, arguments=None, timeout=120):
+        error, text, result = client.call(tool, arguments, timeout=timeout)
+        expect(not error, f"{tool}: {short(text, 300)}")
+        return text, result
+
+    def read_json():
+        with open(os.path.join(state["folder"], "report.json"), encoding="utf-8") as file:
+            return json.load(file)
+
+    def create():
+        pins = [{"u": 0.5, "v": 0.55, "note": "the centre"},
+                {"u": 0.3, "v": 0.3, "u2": 0.45, "v2": 0.4, "note": "a box"}]
+        started = time.time()
+        text, result = call("create_report", {"title": title, "where": "agent_check", "what_wrong": "A check",
+                                              "pins": pins, "max_width": 320}, timeout=180)
+        seconds = time.time() - started
+        match = re.search(r"^Saved (.+?)\. Emulation", text, re.M)
+        expect(match, short(text))
+        state["folder"] = match.group(1)
+        for name in ("report.json", "report.md", "state.sav", "pins/1.txt", "pins/2.txt", "config/settings.txt"):
+            expect(os.path.isfile(os.path.join(state["folder"], name)), f"no {name}")
+        state["vr"] = "the headset's eyes" in text
+        drawmap = re.search(r"^- Draw map: (.+)$", text, re.M)
+        if drawmap and "cells" in drawmap.group(1):
+            for name in ("capture/drawmap-left.png", "capture/drawmap-right.png", "capture/draws.bin",
+                         "screenshot-marked-left.png"):
+                expect(os.path.isfile(os.path.join(state["folder"], name)), f"no {name}")
+            expect("Draw #" in text, "no pin found a draw")
+        return f"{seconds:.1f} s; draw map: {drawmap.group(1) if drawmap else 'none'}"
+
+    def report_json():
+        report = read_json()
+        expect(report.get("schema") == 1 and report.get("title") == title, short(json.dumps(report)))
+        expect(len(report.get("pins", [])) == 2 and report["pins"][1].get("box"), "pins")
+        expect(report.get("frames_to_picture", -1) >= 1, f"frames_to_picture {report.get('frames_to_picture')}")
+        return f"frames_to_picture {report['frames_to_picture']}, pin 1 draw {report['pins'][0].get('draw')}"
+
+    def listed():
+        text, _ = call("list_reports")
+        for line in text.splitlines():
+            if line.rstrip().endswith(state["folder"]):
+                state["number"] = line.split(".")[0]
+        expect("number" in state, "not listed")
+        reports = os.path.dirname(os.path.dirname(state["folder"]))
+        with open(os.path.join(reports, "index.md"), encoding="utf-8") as file:
+            expect(os.path.basename(state["folder"]) in file.read(), "not in index.md")
+        return f"number {state['number']}"
+
+    def get():
+        text, result = call("get_report", {"report": state["number"], "max_width": 320})
+        expect(f"# {title}" in text, short(text))
+        images = png_images(result)
+        expect(len(images) == (2 if state["vr"] else 1), f"{len(images)} picture(s)")
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+            with open(os.path.join(out_dir, "report.png"), "wb") as file:
+                file.write(images[0])
+        return f"{len(images)} picture(s)"
+
+    def status():
+        call("set_report_status", {"report": state["number"], "status": "fix ready", "note": "agent_check"})
+        call("set_report_status", {"report": state["number"], "status": "still there", "note": "agent_check"})
+        report = read_json()
+        history = report.get("history", [])
+        expect(report.get("status") == "still there" and len(history) == 2, short(json.dumps(history)))
+        return "fix ready, then still there"
+
+    def load():
+        text, result = call("load_report", {"report": state["number"], "max_width": 320}, timeout=120)
+        expect("Loaded the savestate" in text, short(text))
+        shot = decode_png(png_images(result)[0])
+        _, result = call("get_report", {"report": state["number"], "max_width": 320, "pins": False})
+        pictures = [decode_png(data) for data in png_images(result)]
+        largest = [picture_difference(shot, picture, 0 if i == 0 else shot[0] - picture[0])
+                   for i, picture in enumerate(pictures)]
+        expect(max(largest) <= 2, f"the picture differs from the report's (largest difference {largest})")
+        return f"same picture (largest difference {max(largest)})"
+
+    def delete():
+        folder = state["folder"]
+        shutil.rmtree(folder)
+        game = os.path.dirname(folder)
+        if not os.listdir(game):
+            os.rmdir(game)
+        call("list_reports")
+        with open(os.path.join(os.path.dirname(game), "index.md"), encoding="utf-8") as file:
+            expect(os.path.basename(folder) not in file.read(), "still in index.md")
+        return "the folder and its index line are gone"
+
+    checks.run("create_report", create)
+    if "folder" not in state:
+        return
+    checks.run("report.json", report_json)
+    checks.run("list_reports and index.md", listed)
+    if "number" in state:
+        checks.run("get_report", get)
+        checks.run("set_report_status", status)
+        checks.run("load_report gives the report's picture", load)
+    checks.run("delete the check's report", delete)
+    if not was_paused:
+        client.call("resume")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, default=7364)
@@ -783,6 +973,7 @@ def main():
     parser.add_argument("--vr", action="store_true", help="also run the checks that need a VR session (implies --game)")
     parser.add_argument("--memory", action="store_true", help="also run the memory and code checks (implies --game)")
     parser.add_argument("--debug", action="store_true", help="also run the debugger checks (implies --game)")
+    parser.add_argument("--reports", action="store_true", help="also run the issue report checks (implies --game)")
     parser.add_argument("--out", default="", help="directory for the screenshots")
     args = parser.parse_args()
 
@@ -797,7 +988,7 @@ def main():
         print("The server wants a token (Settings > VR > Agent Server > Token): pass it with --token.")
         return 2
     protocol_checks(client, checks)
-    if args.game or args.vr or args.memory or args.debug:
+    if args.game or args.vr or args.memory or args.debug or args.reports:
         game_checks(client, checks, args.out)
     if args.vr:
         vr_checks(client, checks, args.out)
@@ -805,6 +996,8 @@ def main():
         memory_checks(client, checks, args.out)
     if args.debug:
         debug_checks(client, checks)
+    if args.reports:
+        report_checks(client, checks, args.out)
     print(f"{checks.passed} passed, {checks.failed} failed")
     return 1 if checks.failed else 0
 

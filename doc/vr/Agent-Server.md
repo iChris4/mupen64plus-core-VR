@@ -11,8 +11,10 @@ Milestones:
   eye.
 - A3: GLideN64 draw captures, previews and element rules.
 - A4: RDRAM reads and writes, memory search, GameShark codes.
-- **A5 (this version):** the core's debugger (breakpoints, watchpoints, steps, registers),
-  traces and a call profile, code patches measured against a baseline, the frame rate.
+- A5: the core's debugger (breakpoints, watchpoints, steps, registers), traces and a call
+  profile, code patches measured against a baseline, the frame rate.
+- **R1 (this version):** issue reports (System > Issue Report, F6) and their tools; see
+  `Issue-Report.md`.
 
 ## Setup
 
@@ -80,6 +82,7 @@ SSE), and the server keeps no sessions. Both protocol eras:
 | Debugger (A5) | `set_breakpoint` (an address or path; a register condition; `on_return` stops after each return of the function; `log_only` records without stopping), `set_watchpoint` (reads and/or writes of 1 to 8 bytes; a condition on the value), `remove_breakpoint`, `list_breakpoints`, `continue` (runs until the next stop, with a timeout), `step_instruction`, `break_now`, `get_registers`, `set_register`, `get_callstack` (a guess: ra and return addresses found on the stack), `disassemble` (a count, code before, or `whole_function`: returns, calls, float compares, places setting v0 to 0/1) |
 | Traces (A5) | `trace_function` (calls per VI and frame, callers, a0-a3 histograms, v0 and f0 at return), `trace_memory` (accesses grouped by instruction, with values), `profile_functions` (every function called, per VI, with its shape: where a culling hunt starts) |
 | Experiments (A5) | `test_patches` (up to 12 code patches: `return_0`, `return_1`, `return_void`, `nop`, `branch_always`, `branch_never` or raw words, each run from a reference savestate against a baseline: frames per VI, hangs, draws of one frame, screenshots; nothing stays), `save_patch_as_code` (81 lines in the user's cheat file; asks first), `measure_frame_rate` |
+| Issue reports (R1) | `list_reports`, `get_report`, `load_report` (the report's savestate stepped to its picture; `pose`; its capture becomes the last one), `create_report` (notes and pins; each pin finds its draw and element), `set_report_status` (open, fix ready, confirmed, still there). See `Issue-Report.md`. |
 
 ## How it is built
 
@@ -208,7 +211,8 @@ mode: `0x4000000000000000`; a frame buffer as texture: `0xFB...` with its size).
 
 - **Plugin exports.** `VR/VRAgentApi.h` (C, looked up by name, optional like the core's):
   `VRAgent_GetVersion`, `_GetInfo`, `_Capture`, `_GetDraws`, `_SetPreview`, `_GetRules`,
-  `_SetRule`, `_SaveRules`, `_DiscardRules`. RMG-Core includes the header from the vendored
+  `_SetRule`, `_SaveRules`, `_DiscardRules` (version 2 adds the draw map's, version 3
+  `_SetRuleEx`). RMG-Core includes the header from the vendored
   GLideN64 and looks the functions up in the video plugin at each call
   (`CorePluginsGetSymbol`); another video plugin only loses these tools.
 - **Threads.** Elements and the capture live on the thread that runs the display lists, the
@@ -234,6 +238,18 @@ mode: `0x4000000000000000`; a frame buffer as texture: `0xFB...` with its size).
   (`M64P_VR_RULES_DIR`), saving the game's settings writes the file's rules, not the edits.
 - **What the headset shows.** Previews and rules apply to the next draws; the tools wait for a
   picture drawn after the change as the VR tools do (`ShowVRChange`).
+- **Depth compare filter** (VRAgent version 3, `VRAgent_SetRuleEx`, `vragent_rule.depth`). A
+  rule may match only the draws whose depth compare (the render mode's Z_CMP, other mode L bit
+  4) is on, or off: `set_element_rule ... depth_compare=off`. Rayman 2's dialogue letters are
+  scene draws after the 3D that share their combiner with its water shimmer; only the water
+  compares depth, so `match=combiner depth_compare=off placement=screen` moves every letter to
+  the virtual screen and leaves the water in the scene. In the rules file it is a seventh field,
+  `DepthCompareOn` or `DepthCompareOff`; a filtered rule comes before an unfiltered one of the
+  same match. `get_draw` shows each draw's depth compare. RMG-Core reads a version 2 plugin's
+  rules too (without the field); its rules can't be filtered.
+- **Sprites in the scene.** A texrect after the 3D with prim depth and depth compare (Rayman 2's
+  lums, Murphy's eyes) gets the automatic placement `scene`: it is drawn in the 3D scene at the
+  distance its depth gives (see `VR/VRStereo.h`), not on the virtual screen.
 
 ### Memory and codes (A4)
 
@@ -383,4 +399,8 @@ mode: `0x4000000000000000`; a frame buffer as texture: `0xFB...` with its size).
   stop), a stop after its return, a counter written every frame found with `cheat_search`, then
   `trace_memory` and a write watchpoint on it, `break_now`, `test_patches` with the function
   unchanged and with an infinite loop (hung; nothing stays; refused with GoldenEye's code under
-  the recompiler), `measure_frame_rate`, and the game's CPU emulator back at the end.
+  the recompiler), `measure_frame_rate`, and the game's CPU emulator back at the end;
+- with `--reports` (a game running): `create_report` with a point and a box pin (its files; in a
+  VR session's immersive picture the draw maps and a pin's draw), report.json, `list_reports` and
+  index.md, `get_report`, `set_report_status` twice, `load_report` (its picture must equal the
+  report's), then the report deleted and gone from index.md.
