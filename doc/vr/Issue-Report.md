@@ -165,6 +165,12 @@ New exports: `VRAgent_CaptureEx(frames, flags)`, `VRAgent_GetDrawMap(eye, info, 
   sampling into a target the size of the map and read back; the cells whose colour changed get
   the draw's index + 1. The left walk's draws are the recorded ones; the right walk counts its
   draws in the same order (`walkStarted`, `noteDraw`).
+- A background drawn back at infinity (`Stereo::_warpBackground`, when the first 3D comes) moves
+  every cell of the picture: `Agent::backgroundWarped` gives each cell the draw found where the
+  warp takes its colour from (inside the background's window; around it the edge or row it
+  continues, as `VRBackgroundFragment` does; no draw in the Black mode), then reads the warped
+  picture back as the one the next draw is compared with. Before, the warp's changes went to the
+  first 3D draw: a pin on the area around a title screen named Mario Kart 64's logo.
 - Size: the N64 picture's size x2, at most 640 wide (cells of about half an N64 pixel; 640x480 for
   a 320x240 picture).
 - Cost, measured on Super Mario 64 (Bob-omb Battlefield, about 800 draws, simulated headset): one

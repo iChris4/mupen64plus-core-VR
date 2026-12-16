@@ -251,6 +251,14 @@ mode: `0x4000000000000000`; a frame buffer as texture: `0xFB...` with its size).
 - **Sprites in the scene.** A texrect after the 3D with prim depth and depth compare (Rayman 2's
   lums, Murphy's eyes) gets the automatic placement `scene`: it is drawn in the 3D scene at the
   distance its depth gives (see `VR/VRStereo.h`), not on the virtual screen.
+- **Backdrop placement** (`Placement::Backdrop`, `VRAGENT_PLACE_BACKDROP`, `Backdrop` in the
+  rules file, `set_element_rule placement=backdrop`). At infinity like `background`, but drawn
+  there directly: the game's BackgroundMode (Fill, Stretch, Sphere, Tile) doesn't continue it
+  around, so the rest of the view stays black. For a title screen's picture behind its 3D:
+  `screen` put Super Mario 64's title picture in front of Mario's head, and `background` gave it
+  Sphere's streaks. Super Mario 64 (four flat textures, combiner `00FFFFFFFFFCF87C`) and Mario
+  Kart 64 (`TexRect 0 ... 00FFFFFFFFFCF279 Combiner`, also used by the races' HUD after the 3D)
+  have these rules. A level's own sky keeps its rule and the background mode.
 
 ### Memory and codes (A4)
 
