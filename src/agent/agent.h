@@ -45,6 +45,16 @@ int agent_in_tick(void);
 int agent_controller_merge(int control_id, uint32_t *input);
 /* Vertical interrupts so far. */
 uint64_t agent_vi_count(void);
+/* A savestate was loaded, or a reset asked for (any thread): counted in
+ * Agent_GetCounters' loads. */
+void agent_state_loaded(void);
+/* A savestate was saved (emulation thread): counted in Agent_GetCounters'
+ * saves. */
+void agent_state_saved(void);
+/* The input of controller control_id (0 to 3) for a controller command,
+ * after agent_controller_merge: the frontend's input hook
+ * (Agent_SetInputHook) may change the keys and whether it is plugged in. */
+void agent_input(int control_id, uint32_t *keys, int *plugged);
 /* One wait of the debugger's stop: a headset frame in VR (else 10 ms), then
  * the tick. */
 void agent_break_idle(void);

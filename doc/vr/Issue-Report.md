@@ -9,8 +9,9 @@ with which settings.
 
 Plan: `C:\Users\Christophe\.claude\plans\this-repertory-is-for-cached-gosling.md`.
 
-- **R1 (this version):** reports, the window, GLideN64's draw map, the agent tools.
-- R2: Record (inputs from a savestate), playback, the recording frame by frame.
+- R1: reports, the window, GLideN64's draw map, the agent tools.
+- **R2 (this version):** Record (the controllers' input from a savestate), playback, the
+  recording frame by frame, pins on its frames.
 
 ## Making a report
 
@@ -23,11 +24,22 @@ Plan: `C:\Users\Christophe\.claude\plans\this-repertory-is-for-cached-gosling.md
     on-screen display and status bar the same line. The notes and pins come later, on the desktop
     (Saved Reports > Add Notes and Pins).
   - otherwise: as the menu entry.
-- The agent's `create_report` does the same as the window, with the notes and pins as arguments.
+- **The hotkey Record Issue** (default **Shift+F6**, the same key, so easy to find with the
+  headset on) records how the issue happens (see Recordings):
+  - in a VR session showing pictures, with the window not active: the first press starts
+    recording (the headset shows "Recording an issue (up to 60 s)"); the second saves the report
+    at once with the recording, *needs notes*, and the game goes on. The frames are drawn when
+    the report is opened in the window (Saved Reports > Add Notes and Pins, with the report's
+    game running), or by the agent.
+  - otherwise: the first press starts recording and leaves the game the keyboard; the second
+    opens the window and captures the report there, then draws the recording's frames.
+- The agent's `create_report` does the same as the window, with the notes and pins as arguments;
+  `record_report` starts a recording and `create_report recording=true` saves it.
 
-The hotkey is an action of its own (`action_IssueReport_Hotkey`, added to the main window once,
-as the volume hotkeys), so a click on the menu entry always opens the window, even in a VR
-session. Like RMG's other hotkeys it works while RMG's window is the active window.
+The hotkeys are actions of their own (`action_IssueReport_Hotkey`, `action_RecordIssue_Hotkey`,
+added to the main window once, as the volume hotkeys), so a click on the menu entry always opens
+the window, even in a VR session. Like RMG's other hotkeys they work while RMG's window is the
+active window.
 
 ## The folder
 
@@ -57,6 +69,15 @@ index.md                         one line per report, newest first (Made | Statu
     config/element-rules.ini     a copy of the game's GLideN64-VR rules file, when there is one
     config/cheats.txt            the enabled cheats
     log.txt                      the agent's log ring
+    recording/                   (Record Issue) start.sav: the savestate it starts from
+      inputs.jsonl               each controller command the game read: VI from the start, controller,
+                                 plugged in, buttons, stick, the exact value (hex)
+      vr-input.jsonl             the head pose at each VI the game read its controllers (for reference)
+      info.json                  the game, length, counts, why it stopped by itself
+      frames/NNNNNN.jpg          its pictures one by one (the left eye in VR, else RMG's window)
+      frames/frames.jsonl        one line per picture: number, file, seconds, commands played before it
+      frames/info.json           how they were drawn (count, complete, drift)
+    pins/frame-NNNNNN.png        a recording frame with its pins drawn on it
 ```
 
 Names go through `SanitizeFileName` (no reserved characters, no trailing dots, Windows device
@@ -86,6 +107,50 @@ longer matches the folders (a report deleted by hand).
 writes pins/<n>.txt, the marked pictures (`DrawPins`: rings, boxes, a 3x5 digit font),
 report.json, report.md and index.md. A saved report opened again (Add Notes and Pins) is
 rewritten in place and loses *needs notes*.
+
+## Recordings (R2)
+
+**What is recorded.** The core calls an input hook (`Agent_SetInputHook`, in
+`input_plugin_compat.c`) on each controller command of the game, after the input plugin, the VR
+controllers and the agent's controller are merged: the value it passes is what the game reads.
+The hook gets the port, the value, whether a controller is plugged in, the VI count, and the
+savestate load and save counts; it may replace the value and the plugged-in flag. So a recording
+replays gamepads, VR controllers and `press_input` alike, without a movie file.
+
+**Recording** (`IssueReport/InputRecorder`, from DolphinXR):
+- Start (a worker thread): holds the emulation-thread tick, pauses, saves `recording/start.sav`
+  into a new pending report folder, records from that savestate on, resumes. In a VR session the
+  headset says so.
+- Each controller command is kept with its VI since the start. The head pose is kept at each VI
+  the game reads its controllers (about once a game frame), for reference.
+- Up to 60 s of game time; a savestate loaded meanwhile (or a reset) stops it. A recording that
+  stopped by itself waits for Stop; the headset says why.
+- Stop writes `inputs.jsonl`, `vr-input.jsonl` and `info.json`; the capture then goes into the
+  same folder, so the report holds the recording.
+
+**Playback:** loads `start.sav`, then gives the n-th command of each controller after the load
+the n-th recorded one, and pauses at the end. It follows the recording exactly when the game
+reads its controllers as recorded; each command's VI says whether it did (the drift, in VIs). The
+head stays live.
+
+**Frames** (`IssueReport/RecordingFrames`): the recording is played again from `start.sav` at
+normal speed, and each new picture is saved:
+- in VR the left eye, when the compositor got a picture; `Agent_ReadEyeScaled` scales it on the
+  GPU (halving blits) to at most 640 wide before the readback;
+- otherwise RMG's window at the video plugin's swap;
+- a picture counts when it differs from the last one kept (at least 64 pixels by more than 24
+  levels in a channel; the first one once the game drew a frame after the load). GLideN64
+  presents at each VI, so a 30 fps game shows each picture twice; a game may also draw a picture
+  over several display lists and show it at a VI without one, and some pictures have no display
+  list at all: the CPU writes them into RDRAM (Rayman 2's level transitions). Counting the
+  `frames` changes missed those. Rayman 2 gives about 45 pictures a second in play (small
+  animations count), Super Mario 64 30;
+- JPEG at quality 50 through Qt (an 8-entry queue to a writer thread), about 40 KB a picture at
+  640 wide; frames.jsonl lists them;
+- then the report's `state.sav` is loaded again and stepped to its picture.
+
+`play_report frame=N` (and the window's pins) number the pictures the same way, so playing to
+frame N pauses on the same picture as `frames/N.jpg`.
 
 ## GLideN64's draw map (`VRAgentApi.h` version 2)
 
@@ -119,6 +184,17 @@ New exports: `VRAgent_CaptureEx(frames, flags)`, `VRAgent_GetDrawMap(eye, info, 
   the other eye; Title, Where, What is wrong, What I expected; the pins table (#, the draw and
   eye, the note; the draw's line and element as its tooltip); Save, Save and Resume, Discard,
   Open Folder.
+- **Record** (R2): Record / Stop Recording (with its seconds). Stop, New Capture, or the hotkey,
+  stops it and captures the report into the recording's folder; a recording started here that
+  stops by itself (the limit, a savestate loaded) is captured at once. Then its frames are drawn:
+  the game plays the recording again, the timeline fills, and Save waits until the game is back
+  at the report's picture (Stop ends the drawing early; the frames drawn stay).
+- **The timeline** (R2): the recording's frames, then the report's pictures (each eye).
+  `|< << < slider > >> >|`, and on the picture Left/Right (one), Page Up/Down (10), Home/End.
+  The picture list has "Recording, frame by frame (N frames)", back to the frame shown last. A
+  pin on a frame keeps its frame number: no draw (the map is the report picture's), saved drawn
+  on the frame in `pins/frame-N.png`. A report opened later shows its frames, or Draw Frames
+  when they were not drawn (the hotkey in the headset), with the report's game running.
 - **Saved Reports tab:**
   - Columns Made, Status ("open, needs notes", "fix ready" in bold; the last history entry as
     its tooltip), Game, Where, Title, Build. The tab's title counts the reports that need notes
@@ -135,6 +211,10 @@ New exports: `VRAgent_CaptureEx(frames, flags)`, `VRAgent_GetDrawMap(eye, info, 
     browser by MD5 and started (after asking before stopping another game); the state loads once
     it has run 2 s. RMG started with a ROM on its command line has no ROM list until that game
     ends: the details then say to start the game first.
+  - **Play Recording** (R2): the report's recording from its start savestate, as it was played;
+    the game pauses at its end and the list's status says how it went (the commands played and
+    the drift). Stop Playback gives the controllers back. Starts the report's game as Load State
+    does.
   - **Fixed** (confirmed), **Still There...** (with a note), Open report.md, Open Folder, Open
     Reports Folder.
   - **Delete Report...** (the list's right click menu, or Del in the list): after a question
@@ -142,8 +222,9 @@ New exports: `VRAgent_CaptureEx(frames, flags)`, `VRAgent_GetDrawMap(eye, info, 
     the trash elsewhere), and the game's folder too once it has no report left; index.md is
     rewritten. A report open in the Report tab is closed there. The next report gets the
     selection, so Del goes on down the list.
-- Captures and loads run on the window's thread (they wait for RMG's UI thread, which must not
-  block); the destructor joins it and discards a capture that was not saved.
+- Captures, loads, recording starts and playbacks run on the window's thread (they wait for RMG's
+  UI thread, which must not block); the frames are drawn on a second one. The destructor stops
+  the drawing, joins both and discards a capture that was not saved.
 
 ## Agent tools (`Agent/Tools/ReportTools.cpp`)
 
@@ -154,7 +235,14 @@ New exports: `VRAgent_CaptureEx(frames, flags)`, `VRAgent_GetDrawMap(eye, info, 
   agent's last capture, so its `e<n>` and `f0#<i>` work with `get_draw`, `set_preview` and
   `set_element_rule`; returns a screenshot.
 - `create_report`: title, where, what_wrong, expected, pins (`u`, `v`, a box's `u2`, `v2`, `eye`,
-  `note`), `needs_notes`.
+  `note`; `frame` puts it on a recording frame), `needs_notes`; `recording=true` stops the
+  recording and saves it in the report, then draws its frames (`frames=false`: later).
+- `record_report` (R2): start, cancel, status (also a playback's progress).
+- `play_report` (R2): plays a report's recording from its start savestate to its end (`wait`,
+  `pause_at_end`, `timeout_s`) and says the drift; `frame=N` stops on the recording's picture N
+  instead (the playback goes on with `advance_frames`).
+- `render_report_frames` (R2): draws the frames again (`max_width`, `quality`), then the pins on
+  frames, report.md.
 - `set_report_status`: open, fix ready, confirmed, still there, with a note (the history keeps the
   date and build).
 
@@ -185,6 +273,32 @@ each pin named its draw (Murphy's eyes, the lum: texrects after the 3D, then on 
 screen; the dialogue's letters: scene triangles). `load_report` into the user's running game gave
 the report's picture.
 
+## Verified, R2 (2026-12-16, my isolated RMG on port 7365, Super Mario 64 slot 0)
+
+- The agent: `record_report`, `press_input`, `create_report recording=true` (12.9 s, 1556
+  commands, 389 frames of the window, drift 0); `play_report` played 1556 of 1556 commands at
+  their VIs and its end picture equals the report's; `play_report frame=20` pauses on the same
+  picture as `frames/000020.jpg`. In the simulated headset: 88 left-eye frames (640x689, about
+  39 KB each), drift 0, `play_report frame=10` gives frame 10's picture.
+- A savestate loaded while recording stops it ("stopped by itself"), and the report says where;
+  cancel removes the pending folder.
+- The window through UI Automation, outside VR and in the simulated headset: Record, the agent's
+  `press_input`, Stop Recording: the capture, then 192 frames (143 left-eye frames in VR) drawn
+  while Save waits; the timeline's buttons; a pin on frame 10 (`pins/frame-000010.png` drawn on
+  Mario) and one on the right eye (its draw found); Save; Saved Reports > Play Recording: 768 of
+  768 (572 of 572 in VR) commands played exactly as recorded, Stop Playback while it plays.
+- `agent_check.py --vr --reports` 40 passed (the recording checks: record, create with frames and
+  a pin on frame 5, list, play to the end, play to frame 5); outside VR, `--reports` 31 passed.
+- The user's report "Level transition" (Rayman 2, Shift+F6 in the headset): the effect when
+  entering or leaving a level showed only in the right eye, and its frames missed it. The game
+  writes those pictures with the CPU (about 4.5 s without a display list); GLideN64 draws RDRAM
+  into the frame buffer (`RDRAMtoColorBuffer::copyFromRDRAM`), which holds the right eye's walk,
+  while the left eye kept its stereo copy of the last 3D frame. Now `copyFromRDRAM` tells the
+  presenter (`Presenter::noteCpuPicture`) and both eyes show the buffer until the game draws a
+  colour image there again. In normal play nothing calls it (0 calls in 2 s of play; 272 in the
+  transition). Drawn again on my copy: 404 frames over 11.5 s, the dissolve included (25-30
+  frames a half second), the black seconds after it one frame.
+
 ## Limits
 
 - Pins on a picture shown on the virtual screen, and outside VR, keep their place only (no map
@@ -193,3 +307,7 @@ the report's picture.
   draws).
 - `load_report` and Load State need the report's game (same MD5); the agent starts it with
   `boot_game`.
+- A recording replays the controllers, not the head: a game that reads back its own picture
+  (GLideN64's copies to RDRAM) sees the head-dependent picture in VR and may drift; the drift says
+  so. The frames are what the replay shows, from the live head.
+- Drawing the frames takes the game over for about the recording's length.

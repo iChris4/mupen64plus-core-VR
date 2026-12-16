@@ -48,6 +48,7 @@
 #include "device/device.h"
 #include "main/list.h"
 #include "main/main.h"
+#include "agent/agent.h"
 #include "osal/files.h"
 #include "osal/preproc.h"
 #include "osd/osd.h"
@@ -1512,6 +1513,10 @@ int savestates_load(void)
         filepath = NULL;
     }
 
+    // the agent's input recordings stop there (agent/agent.c)
+    if (ret)
+        agent_state_loaded();
+
     // deliver callback to indicate completion of state loading operation
     StateChanged(M64CORE_STATE_LOADCOMPLETE, ret);
 
@@ -2236,6 +2241,10 @@ int savestates_save(void)
     {
         StateChanged(M64CORE_STATE_SAVECOMPLETE, ret);
     }
+
+    // the agent's input recordings start there (agent/agent.c)
+    if (ret)
+        agent_state_saved();
 
     savestates_clear_job();
     return ret;

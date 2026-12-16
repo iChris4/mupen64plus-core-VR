@@ -273,6 +273,152 @@ int vr_gl_read_rgba(uint32_t texture, void *pixels)
     return glGetError() == GL_NO_ERROR;
 }
 
+/* ---- scaled reads of the eye copies (Agent_ReadEyeScaled): blits halve the
+ * picture while it is over twice the size asked for, so that each output pixel
+ * averages the pixels it covers, then one blit makes the size; only that is
+ * read back. The copies are plain RGBA8 textures (vr_gl_sim_create_textures),
+ * so blits leave their bytes as stored. */
+
+#ifndef GL_READ_FRAMEBUFFER
+#define GL_READ_FRAMEBUFFER 0x8CA8
+#define GL_DRAW_FRAMEBUFFER 0x8CA9
+#define GL_DRAW_FRAMEBUFFER_BINDING 0x8CA6
+#define GL_READ_FRAMEBUFFER_BINDING 0x8CAA
+#define GL_COLOR_ATTACHMENT0 0x8CE0
+#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
+#endif
+
+typedef void (APIENTRY *vr_glGenFramebuffers_t)(GLsizei n, GLuint *framebuffers);
+typedef void (APIENTRY *vr_glDeleteFramebuffers_t)(GLsizei n, const GLuint *framebuffers);
+typedef void (APIENTRY *vr_glBindFramebuffer_t)(GLenum target, GLuint framebuffer);
+typedef void (APIENTRY *vr_glFramebufferTexture2D_t)(GLenum target, GLenum attachment, GLenum textarget,
+                                                     GLuint texture, GLint level);
+typedef GLenum (APIENTRY *vr_glCheckFramebufferStatus_t)(GLenum target);
+typedef void (APIENTRY *vr_glBlitFramebuffer_t)(GLint src_x0, GLint src_y0, GLint src_x1, GLint src_y1,
+                                                GLint dst_x0, GLint dst_y0, GLint dst_x1, GLint dst_y1,
+                                                GLbitfield mask, GLenum filter);
+
+static struct {
+    int looked_up;
+    vr_glGenFramebuffers_t gen;
+    vr_glDeleteFramebuffers_t del;
+    vr_glBindFramebuffer_t bind;
+    vr_glFramebufferTexture2D_t attach;
+    vr_glCheckFramebufferStatus_t check;
+    vr_glBlitFramebuffer_t blit;
+} l_fbo;
+
+static int fbo_functions(void)
+{
+    if (!l_fbo.looked_up) {
+        l_fbo.gen = (vr_glGenFramebuffers_t) (void (*)(void)) wglGetProcAddress("glGenFramebuffers");
+        l_fbo.del = (vr_glDeleteFramebuffers_t) (void (*)(void)) wglGetProcAddress("glDeleteFramebuffers");
+        l_fbo.bind = (vr_glBindFramebuffer_t) (void (*)(void)) wglGetProcAddress("glBindFramebuffer");
+        l_fbo.attach = (vr_glFramebufferTexture2D_t) (void (*)(void)) wglGetProcAddress("glFramebufferTexture2D");
+        l_fbo.check = (vr_glCheckFramebufferStatus_t) (void (*)(void)) wglGetProcAddress("glCheckFramebufferStatus");
+        l_fbo.blit = (vr_glBlitFramebuffer_t) (void (*)(void)) wglGetProcAddress("glBlitFramebuffer");
+        l_fbo.looked_up = 1;
+    }
+    return l_fbo.gen != NULL && l_fbo.del != NULL && l_fbo.bind != NULL && l_fbo.attach != NULL &&
+           l_fbo.check != NULL && l_fbo.blit != NULL;
+}
+
+int vr_gl_read_rgba_scaled(uint32_t texture, unsigned int texture_width, unsigned int texture_height,
+                           int x, int y, int width, int height,
+                           unsigned int out_width, unsigned int out_height, void *pixels)
+{
+    vr_glBindBuffer_t bind_buffer = vr_gl_bind_buffer();
+    GLint read_fb = 0, draw_fb = 0, pack = 0, alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
+    GLboolean scissor, srgb;
+    GLuint fbo[2] = { 0, 0 };
+    uint32_t steps[2] = { 0, 0 };
+    unsigned int step_width[2] = { 0, 0 }, step_height[2] = { 0, 0 };
+    uint32_t source = texture;
+    int sx = x, sy = y, sw = width, sh = height;
+    int current = 0, ok = 1;
+
+    if (!fbo_functions() || texture == 0 || width <= 0 || height <= 0 || out_width == 0 || out_height == 0 ||
+        x < 0 || y < 0 || (unsigned int) (x + width) > texture_width || (unsigned int) (y + height) > texture_height)
+        return 0;
+
+    while (glGetError() != GL_NO_ERROR) {}
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fb);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &row_length);
+    glGetIntegerv(GL_PACK_SKIP_ROWS, &skip_rows);
+    glGetIntegerv(GL_PACK_SKIP_PIXELS, &skip_pixels);
+    scissor = glIsEnabled(GL_SCISSOR_TEST);
+    srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_FRAMEBUFFER_SRGB);
+
+    l_fbo.gen(2, fbo);
+    /* new framebuffers read and draw their first colour attachment */
+    l_fbo.bind(GL_READ_FRAMEBUFFER, fbo[0]);
+    l_fbo.bind(GL_DRAW_FRAMEBUFFER, fbo[1]);
+
+    for (;;) {
+        /* halve while over twice the size, else the last step makes it */
+        const int last = (unsigned int) sw < out_width * 2u || (unsigned int) sh < out_height * 2u;
+        const unsigned int dw = last ? out_width : (unsigned int) sw / 2u;
+        const unsigned int dh = last ? out_height : (unsigned int) sh / 2u;
+        if (steps[current] == 0 || step_width[current] != dw || step_height[current] != dh) {
+            vr_gl_sim_delete_textures(&steps[current], 1);
+            if (!vr_gl_sim_create_textures(&steps[current], 1, dw, dh)) {
+                ok = 0;
+                break;
+            }
+            step_width[current] = dw;
+            step_height[current] = dh;
+        }
+        l_fbo.attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source, 0);
+        l_fbo.attach(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, steps[current], 0);
+        if (l_fbo.check(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE ||
+            l_fbo.check(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            ok = 0;
+            break;
+        }
+        l_fbo.blit(sx, sy, sx + sw, sy + sh, 0, 0, (GLint) dw, (GLint) dh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        source = steps[current];
+        sx = sy = 0;
+        sw = (int) dw;
+        sh = (int) dh;
+        if (last)
+            break;
+        current = 1 - current;
+    }
+
+    if (ok) {
+        /* read the last step */
+        l_fbo.attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source, 0);
+        if (pack != 0 && bind_buffer != NULL)
+            bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+        glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+        glReadPixels(0, 0, (GLsizei) out_width, (GLsizei) out_height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+        glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
+        glPixelStorei(GL_PACK_SKIP_ROWS, skip_rows);
+        glPixelStorei(GL_PACK_SKIP_PIXELS, skip_pixels);
+        if (pack != 0 && bind_buffer != NULL)
+            bind_buffer(GL_PIXEL_PACK_BUFFER, (GLuint) pack);
+    }
+
+    l_fbo.bind(GL_READ_FRAMEBUFFER, (GLuint) read_fb);
+    l_fbo.bind(GL_DRAW_FRAMEBUFFER, (GLuint) draw_fb);
+    l_fbo.del(2, fbo);
+    vr_gl_sim_delete_textures(steps, 2);
+    if (scissor)
+        glEnable(GL_SCISSOR_TEST);
+    if (srgb)
+        glEnable(GL_FRAMEBUFFER_SRGB);
+    return ok && glGetError() == GL_NO_ERROR;
+}
+
 #else
 
 int vr_gl_fill_binding(void *binding_storage, size_t storage_size, const void **binding_out)
@@ -318,6 +464,15 @@ int vr_gl_copy_image(uint32_t source, uint32_t *copy, unsigned int *copy_width, 
 int vr_gl_read_rgba(uint32_t texture, void *pixels)
 {
     (void) texture; (void) pixels;
+    return 0;
+}
+
+int vr_gl_read_rgba_scaled(uint32_t texture, unsigned int texture_width, unsigned int texture_height,
+                           int x, int y, int width, int height,
+                           unsigned int out_width, unsigned int out_height, void *pixels)
+{
+    (void) texture; (void) texture_width; (void) texture_height; (void) x; (void) y; (void) width;
+    (void) height; (void) out_width; (void) out_height; (void) pixels;
     return 0;
 }
 
