@@ -1062,6 +1062,7 @@ EXPORT m64p_error CALL VR_Init(m64p_vr_gfx_api api, const void *binding, m64p_vr
         return M64ERR_SYSTEM_FAIL;
     if (!vr_get_system() || !vr_create_session(api, binding) || !vr_create_swapchains()) {
         vr_destroy_session();
+        vr_destroy_instance();
         return M64ERR_SYSTEM_FAIL;
     }
 
@@ -1118,6 +1119,11 @@ EXPORT m64p_error CALL VR_Shutdown(void)
     DebugMessage(M64MSG_INFO, "VR: session closed after %llu frames (%llu repeated without a new picture)",
                  (unsigned long long) g_vr.frames_ended, (unsigned long long) g_vr.frames_repeated);
     vr_destroy_session();
+    /* The instance goes with the session, as in DolphinXR: once a session has
+     * exited, SteamVR keeps its home in front of a new session of the same
+     * instance (FOCUSED, frames accepted, none shown). The next VR_Init starts
+     * like a new application. */
+    vr_destroy_instance();
     return M64ERR_SUCCESS;
 }
 

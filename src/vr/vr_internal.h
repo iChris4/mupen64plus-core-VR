@@ -132,8 +132,10 @@ struct vr_hands {
 #define VR_MAX_SWAPCHAIN_IMAGES 8
 
 struct vr_state {
-    /* loader and instance, kept from the first VR_Init until CoreShutdown */
+    /* loader, kept from the first VR_Init until CoreShutdown */
     void *loader;
+    /* instance, one per VR_Init / VR_Shutdown like the session: SteamVR shows
+     * its home to a second session of a kept instance (the first one exited) */
     XrInstance instance;
     XrSystemId system;
 
