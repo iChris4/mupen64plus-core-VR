@@ -30,7 +30,11 @@ immersive picture), list_reports, get_report, set_report_status twice, and load_
 picture must equal the report's; then record_report with press_input, create_report recording=true
 (its frames drawn, a pin on frame 5), play_report to the end (every command at its VI) and to
 frame 5. The reports are deleted at the end (they load their savestates: the game is back a few
-seconds). --out DIR writes the screenshots there.
+seconds). With --menu (implies --game; a VR session with RMG-VR's menu): vr_menu opens the menu
+(the VR controllers kept from the game) and reads its image, points an agent hand at the canvas
+and clicks the Elements tab, scrolls the list, toggles the menu with the left stick click, and
+picks on the game above the panel; then it closes the menu (open again if it was) and gives the
+aim back. It changes no rule or setting. --out DIR writes the screenshots there.
 """
 
 import argparse
@@ -494,6 +498,107 @@ def vr_checks(client, checks, out_dir):
                            ("restore the pause state", restore)):
         checks.run(name, function)
 
+
+
+def menu_hand(text, hand="right"):
+    """(presses, releases, wheel) of a hand in vr_menu's text."""
+    match = re.search(rf"^{hand} hand: .*?(\d+) press\(es\), (\d+) release\(s\), wheel (-?[\d.]+)\.", text, re.M)
+    expect(match, f"no {hand} hand line: {short(text)}")
+    return int(match.group(1)), int(match.group(2)), float(match.group(3))
+
+
+def menu_checks(client, checks, out_dir):
+    error, text, result = client.call("get_status")
+    structured = result.get("structuredContent", {})
+    if not structured.get("running") or not 3 <= structured.get("vr_state", -1) <= 5:
+        print("SKIP VR menu checks: no game, or no VR session showing pictures")
+        return
+    error, text, _ = client.call("vr_menu")
+    if error:
+        print(f"SKIP VR menu checks: {short(text)}")
+        return
+    was_open = text.startswith("VR menu open")
+
+    def menu(arguments=None):
+        error, text, result = client.call("vr_menu", arguments or {})
+        expect(not error and "unknown argument" not in text, short(text, 300))
+        return text, result
+
+    def registered():
+        text, _ = menu()
+        expect("did not register" not in text, short(text))
+        return short(text.split("\n")[0], 80)
+
+    def open_image():
+        drawn = int(re.search(r"Panel images drawn: (\d+)", menu()[0]).group(1))
+        text, _ = menu({"action": "open"})
+        expect("VR menu open" in text and "kept from the game" in text, short(text))
+        # the menu draws at every headset frame while it is open
+        time.sleep(0.2)
+        text, result = menu({"action": "image", "max_width": 768})
+        expect(int(re.search(r"Panel images drawn: (\d+)", text).group(1)) > drawn, "no panel image drawn")
+        width, height = save_png(out_dir, "menu.png", result)
+        expect(width == 768 and height == 540, f"image {width}x{height}")
+        return f"{width}x{height}"
+
+    def click():
+        text, _ = menu({"action": "point", "x": 720, "y": 540})
+        expect("on the panel at (720, 540)" in text, short(text))
+        presses, releases, _ = menu_hand(text)
+        # the Elements tab
+        text, _ = menu({"action": "click", "x": 91, "y": 116})
+        expect("on the panel at (91, 116)" in text, short(text))
+        after = menu_hand(text)
+        expect(after[0] == presses + 1 and after[1] == releases + 1, f"presses {presses}/{releases} -> {after}")
+        return f"{after[0]} press(es)"
+
+    def scroll():
+        menu({"action": "point", "x": 349, "y": 628})
+        before = menu_hand(menu()[0])[2]
+        text, _ = menu({"action": "scroll", "steps": -3})
+        after = menu_hand(text)[2]
+        expect(after < before, f"wheel {before} -> {after}")
+        return f"wheel {before:.1f} -> {after:.1f}"
+
+    def toggle():
+        text, _ = menu({"action": "toggle"})
+        expect("VR menu closed" in text, short(text))
+        text, _ = menu({"action": "toggle"})
+        expect("VR menu open" in text, short(text))
+
+    def pick():
+        text, _ = menu({"action": "pick"})
+        expect("A pick is armed" in text, short(text))
+        picks = int(m.group(1)) if (m := re.search(r" (\d+) pick\(s\)", text)) else 0
+        # off the panel, above it: the game's picture
+        text, _ = menu({"action": "aim", "yaw_deg": -5, "pitch_deg": 38})
+        expect("the right hand's beam picks" in text, short(text))
+        text, _ = menu({"action": "trigger"})
+        m = re.search(r" (\d+) pick\(s\), the last at \(([\d.]+), ([\d.]+)\)", text)
+        expect(m and int(m.group(1)) == picks + 1, short(text))
+        expect("A pick is armed" not in text, "the pick is still armed")
+        time.sleep(0.5)   # the list comes with the next game picture
+        text, result = menu({"action": "image", "max_width": 768})
+        save_png(out_dir, "menu_pick.png", result)
+        return f"at ({m.group(2)}, {m.group(3)})" + ("" if "outside" not in text else " (outside the picture)")
+
+    def close():
+        text, _ = menu({"action": "close"})
+        expect("VR menu closed" in text and "kept from the game" not in text, short(text))
+        text, _ = menu({"action": "release"})
+        expect("The tracked aim" in text and "The aim is the agent's" not in text, short(text))
+        if was_open:
+            menu({"action": "open"})
+        return "left " + ("open" if was_open else "closed")
+
+    for name, function in (("vr_menu registered", registered),
+                           ("open, the panel's image", open_image),
+                           ("point and click", click),
+                           ("scroll", scroll),
+                           ("left stick toggles", toggle),
+                           ("a pick on the game", pick),
+                           ("close, aim released", close)):
+        checks.run(name, function)
 
 SCRATCH = 0x80000358  # the last word of libultra's osAppNMIBuffer: games read it at boot only
 
@@ -1063,6 +1168,7 @@ def main():
     parser.add_argument("--memory", action="store_true", help="also run the memory and code checks (implies --game)")
     parser.add_argument("--debug", action="store_true", help="also run the debugger checks (implies --game)")
     parser.add_argument("--reports", action="store_true", help="also run the issue report checks (implies --game)")
+    parser.add_argument("--menu", action="store_true", help="also run the VR menu checks (implies --game)")
     parser.add_argument("--out", default="", help="directory for the screenshots")
     args = parser.parse_args()
 
@@ -1077,7 +1183,7 @@ def main():
         print("The server wants a token (Settings > VR > Agent Server > Token): pass it with --token.")
         return 2
     protocol_checks(client, checks)
-    if args.game or args.vr or args.memory or args.debug or args.reports:
+    if args.game or args.vr or args.memory or args.debug or args.reports or args.menu:
         game_checks(client, checks, args.out)
     if args.vr:
         vr_checks(client, checks, args.out)
@@ -1087,6 +1193,8 @@ def main():
         debug_checks(client, checks)
     if args.reports:
         report_checks(client, checks, args.out)
+    if args.menu:
+        menu_checks(client, checks, args.out)
     print(f"{checks.passed} passed, {checks.failed} failed")
     return 1 if checks.failed else 0
 

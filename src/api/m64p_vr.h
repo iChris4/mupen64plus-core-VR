@@ -49,7 +49,8 @@
 extern "C" {
 #endif
 
-#define M64P_VR_API_VERSION 0x010000
+/* 1.1: the frontend's menu in the headset (VR_Menu*) */
+#define M64P_VR_API_VERSION 0x010100
 
 typedef enum {
     M64VR_GFX_OPENGL = 1,
@@ -160,6 +161,102 @@ EXPORT m64p_error    CALL VR_ReleaseImage(int eye);
 EXPORT m64p_error    CALL VR_Submit(const m64p_vr_submit *submit);
 /* Makes the current head pose the new home. Any thread. */
 EXPORT m64p_error    CALL VR_Recenter(void);
+#endif
+
+/* ------------------------------------------------------------------ menu
+ *
+ * A frontend's menu in the headset: a panel the frontend draws (with Dear
+ * ImGui, say), which the core shows in front of the user, operated with the
+ * VR controllers' laser pointers, and a toast for short notices. The core
+ * places and composites them, reads the controllers (the left thumbstick
+ * click opens and closes the menu, the left menu button closes it) and keeps
+ * the VR controllers from the game while the menu is open, and until every
+ * button pressed meanwhile is released.
+ *
+ * The frontend registers a callback. The core calls it once per headset
+ * frame of a running session, while emulation runs and while it is paused,
+ * on the emulation thread with the video plugin's context current. When the
+ * frame shows the panel or the toast, the call hands it the panel's image to
+ * draw into, which the core then shows; otherwise it may poll its own state.
+ */
+
+/* The panel's image: the canvas, then the laser beams' two strips (the
+ * pointer's, the pick's: a bright core along the middle, fading out at the
+ * top, the far end) and the pick's ring (a circle in a square, at the top).
+ * Drawn as on a GL screen: the top row is the image's last row in memory
+ * (a viewport over the whole image and y up in clip space), and positions
+ * are given from the top left. */
+#define M64VR_MENU_CANVAS_WIDTH     1440
+#define M64VR_MENU_CANVAS_HEIGHT    1080
+#define M64VR_MENU_STRIP_WIDTH      16
+#define M64VR_MENU_RING_SIZE        64
+#define M64VR_MENU_IMAGE_WIDTH      (M64VR_MENU_CANVAS_WIDTH + 2 * M64VR_MENU_STRIP_WIDTH + M64VR_MENU_RING_SIZE)
+#define M64VR_MENU_IMAGE_HEIGHT     M64VR_MENU_CANVAS_HEIGHT
+/* The toast: the top left of the canvas, drawn while the menu is closed */
+#define M64VR_MENU_TOAST_WIDTH      960
+#define M64VR_MENU_TOAST_HEIGHT     144
+
+typedef enum {
+    M64VR_MENU_FRAME = 1,       /* a headset frame */
+    M64VR_MENU_SESSION_END      /* the session ends: release the GL objects made for the menu */
+} m64p_vr_menu_event;
+
+typedef struct {
+    uint32_t tracked;           /* the controller's aim pose is known */
+    uint32_t on_panel;          /* its laser meets the canvas (the menu is open) */
+    float x, y;                 /* there, in canvas pixels from the top left */
+    uint32_t presses;           /* select presses (trigger, or A on the right hand) while the menu
+                                 * was open, counted since the session began; a press that picked
+                                 * is not counted */
+    uint32_t releases;          /* ... and their releases (one for each press, closing included) */
+    float wheel;                /* thumbstick scrolling while the menu was open, in wheel steps, up
+                                 * positive, accumulated since the session began */
+} m64p_vr_menu_hand;
+
+typedef struct {
+    uint32_t size;              /* sizeof(m64p_vr_menu_frame) */
+    m64p_vr_menu_event event;
+    uint32_t texture;           /* not 0: the GL texture (M64VR_MENU_IMAGE_WIDTH x HEIGHT, RGBA8, the
+                                 * core's: its parts are copied into the headset's swapchains) to
+                                 * draw the panel's image into now, through a framebuffer of the
+                                 * callback's (clear it to transparent black first, and blend
+                                 * premultiplied: the layers use the source alpha) */
+    uint32_t is_srgb;           /* the headset shows the values as gamma-encoded (sRGB): write them
+                                 * verbatim (GL_FRAMEBUFFER_SRGB disabled) */
+    uint32_t open;              /* the menu is open: draw the canvas, strips and ring */
+    uint32_t open_serial;       /* counts the openings */
+    uint32_t toast;             /* the toast shows (the menu is closed): draw it at the top left */
+    uint32_t pick_armed;        /* VR_MenuSetPick armed a pick */
+    int32_t pick_hand;          /* the hand whose beam would pick now (pointing off the panel), -1 none */
+    uint32_t picks;             /* picks made since the session began */
+    float pick_u, pick_v;       /* the last one's point in the left eye's picture, 0 to 1 from the top left */
+    uint32_t pick_in_picture;   /* it fell in the picture of an immersive (projection) layer */
+    int64_t time_ns;            /* host time of the call */
+    m64p_vr_menu_hand hand[2];  /* left, right */
+} m64p_vr_menu_frame;
+
+typedef void (*m64p_vr_menu_callback)(void *context, const m64p_vr_menu_frame *frame);
+
+typedef m64p_error (*ptr_VR_MenuSetCallback)(m64p_vr_menu_callback, void *);
+typedef m64p_error (*ptr_VR_MenuSetOpen)(int);
+typedef m64p_error (*ptr_VR_MenuSetPick)(int);
+typedef m64p_error (*ptr_VR_MenuShowToast)(unsigned int);
+typedef m64p_error (*ptr_VR_MenuPulse)(int, float, unsigned int);
+
+#if defined(M64P_CORE_PROTOTYPES)
+/* The frontend's callback, or none (NULL). Any thread but the callback's. */
+EXPORT m64p_error    CALL VR_MenuSetCallback(m64p_vr_menu_callback callback, void *context);
+/* Opens (1) or closes (0) the menu at the next headset frame. Any thread. */
+EXPORT m64p_error    CALL VR_MenuSetOpen(int open);
+/* Arms (1) or disarms (0) a pick: while the menu is open, a hand pointing
+ * off the panel shows a pick beam reaching the virtual screen's distance,
+ * and its select press picks the point at the beam's end in the left eye's
+ * picture (m64p_vr_menu_frame.picks) and disarms. Any thread. */
+EXPORT m64p_error    CALL VR_MenuSetPick(int armed);
+/* Shows the toast for `ms` milliseconds (0 hides it), while the menu is closed. Any thread. */
+EXPORT m64p_error    CALL VR_MenuShowToast(unsigned int ms);
+/* A short vibration of a controller, 0 left or 1 right (amplitude 0 to 1). Any thread. */
+EXPORT m64p_error    CALL VR_MenuPulse(int hand, float amplitude, unsigned int ms);
 #endif
 
 #ifdef __cplusplus

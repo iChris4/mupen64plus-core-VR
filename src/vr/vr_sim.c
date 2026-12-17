@@ -39,6 +39,7 @@
  *   M64P_VR_SIM_PAD=from-to:input[=value],...
  *                                   VR controller inputs held from picture
  *                                   from to picture to: a, b, menu (buttons),
+ *                                   ls (the left stick's click: the VR menu),
  *                                   lx, ly, rx, ry (sticks), lt, rt (triggers),
  *                                   lg, rg (grips); value defaults to 1 */
 
@@ -197,6 +198,7 @@ void vr_sim_hands(struct vr_hands *hands)
         if (strcmp(input, "a") == 0) hands->buttons |= VR_HAND_A;
         else if (strcmp(input, "b") == 0) hands->buttons |= VR_HAND_B;
         else if (strcmp(input, "menu") == 0) hands->buttons |= VR_HAND_MENU;
+        else if (strcmp(input, "ls") == 0) hands->buttons |= VR_HAND_LEFT_STICK;
         else if (strcmp(input, "lx") == 0) hands->stick[0][0] = value;
         else if (strcmp(input, "ly") == 0) hands->stick[0][1] = value;
         else if (strcmp(input, "rx") == 0) hands->stick[1][0] = value;

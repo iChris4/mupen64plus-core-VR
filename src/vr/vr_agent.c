@@ -58,6 +58,8 @@ static struct {
     m64p_agent_head head;
     int hands_set;
     m64p_agent_hands hands;
+    int aim_set;
+    m64p_agent_aim aim;
     int64_t capture_until_ns;   /* copy the eye pictures until then */
     m64p_agent_vr_info info;    /* the summary, but for the state and the agent's settings */
 } l_shared;
@@ -76,6 +78,13 @@ static struct {
 } l_eyes;
 
 static const float l_deg = 0.017453293f;
+
+static float clampf(float value, float lo, float hi)
+{
+    if (!(value == value))
+        return 0.0f;
+    return value < lo ? lo : (value > hi ? hi : value);
+}
 
 static void lock(void)
 {
@@ -96,6 +105,11 @@ static int capturing(void)
     until = l_shared.capture_until_ns;
     unlock();
     return until != 0 && vr_host_time_ns() < until;
+}
+
+int vr_agent_capturing(void)
+{
+    return capturing();
 }
 
 void vr_agent_init(void)
@@ -306,19 +320,65 @@ int vr_agent_hands(struct vr_hands *hands)
         if (l_shared.hands.buttons & M64P_AGENT_HAND_A) hands->buttons |= VR_HAND_A;
         if (l_shared.hands.buttons & M64P_AGENT_HAND_B) hands->buttons |= VR_HAND_B;
         if (l_shared.hands.buttons & M64P_AGENT_HAND_MENU) hands->buttons |= VR_HAND_MENU;
+        if (l_shared.hands.buttons & M64P_AGENT_HAND_LEFT_STICK) hands->buttons |= VR_HAND_LEFT_STICK;
+        hands->aim_valid[0] = hands->aim_valid[1] = 0;  /* the tracked ones, or the agent's aim */
     }
     unlock();
     return set;
 }
 
-/* ------------------------------------------------------------- exports */
-
-static float clampf(float value, float lo, float hi)
+/* An aim of the agent's: its position from home, and its angles or the
+ * direction to a point of the menu's canvas. */
+int vr_agent_aim(struct vr_hands *hands)
 {
-    if (!(value == value))
-        return 0.0f;
-    return value < lo ? lo : (value > hi ? hi : value);
+    m64p_agent_aim aim;
+    int set, hand;
+
+    lock();
+    set = l_shared.aim_set;
+    aim = l_shared.aim;
+    unlock();
+    if (!set)
+        return 0;
+
+    for (hand = 0; hand < 2; ++hand) {
+        const m64p_agent_head *pose = &aim.pose[hand];
+        const float angles[3] = { pose->yaw_deg, pose->pitch_deg, pose->roll_deg };
+        XrVector3f from_home, position, target;
+
+        hands->aim_valid[hand] = 0;
+        if (!aim.valid[hand] || !g_vr.home_valid)
+            continue;
+        from_home.x = pose->x; from_home.y = pose->y; from_home.z = pose->z;
+        position = quat_rotate(g_vr.home.orientation, from_home);
+        position.x += g_vr.home.position.x;
+        position.y += g_vr.home.position.y;
+        position.z += g_vr.home.position.z;
+        hands->aim[hand].position = position;
+        if (aim.at_canvas[hand]) {
+            float dx, dy, dz, horizontal, yaw, pitch;
+            XrQuaternionf q_yaw, q_pitch;
+            if (!vr_menu_canvas_point(aim.canvas_x[hand], aim.canvas_y[hand], &target))
+                continue;
+            /* -Z toward the point: yaw about +Y, then pitch about +X */
+            dx = target.x - position.x;
+            dy = target.y - position.y;
+            dz = target.z - position.z;
+            horizontal = sqrtf(dx * dx + dz * dz);
+            yaw = atan2f(-dx, -dz);
+            pitch = atan2f(dy, horizontal);
+            q_yaw.x = 0.0f; q_yaw.y = sinf(0.5f * yaw); q_yaw.z = 0.0f; q_yaw.w = cosf(0.5f * yaw);
+            q_pitch.x = sinf(0.5f * pitch); q_pitch.y = 0.0f; q_pitch.z = 0.0f; q_pitch.w = cosf(0.5f * pitch);
+            hands->aim[hand].orientation = quat_mul(q_yaw, q_pitch);
+        } else {
+            hands->aim[hand].orientation = quat_mul(g_vr.home.orientation, vr_agent_rotation(angles));
+        }
+        hands->aim_valid[hand] = 1;
+    }
+    return 1;
 }
+
+/* ------------------------------------------------------------- exports */
 
 EXPORT m64p_error CALL Agent_SetVRHead(const m64p_agent_head *head)
 {
@@ -353,7 +413,38 @@ EXPORT m64p_error CALL Agent_SetVRHands(const m64p_agent_hands *hands)
             l_shared.hands.trigger[hand] = clampf(hands->trigger[hand], 0.0f, 1.0f);
             l_shared.hands.grip[hand] = clampf(hands->grip[hand], 0.0f, 1.0f);
         }
-        l_shared.hands.buttons = hands->buttons & (M64P_AGENT_HAND_A | M64P_AGENT_HAND_B | M64P_AGENT_HAND_MENU);
+        l_shared.hands.buttons = hands->buttons & (M64P_AGENT_HAND_A | M64P_AGENT_HAND_B | M64P_AGENT_HAND_MENU
+                                                   | M64P_AGENT_HAND_LEFT_STICK);
+    }
+    unlock();
+    return M64ERR_SUCCESS;
+}
+
+EXPORT m64p_error CALL Agent_SetVRAim(const m64p_agent_aim *aim)
+{
+    int hand;
+
+    if (l_lock == NULL)
+        return M64ERR_NOT_INIT;
+    if (aim != NULL && aim->size < sizeof(m64p_agent_aim))
+        return M64ERR_INPUT_ASSERT;
+    lock();
+    l_shared.aim_set = aim != NULL;
+    if (aim != NULL) {
+        memset(&l_shared.aim, 0, sizeof(l_shared.aim));
+        l_shared.aim.size = sizeof(l_shared.aim);
+        for (hand = 0; hand < 2; ++hand) {
+            l_shared.aim.valid[hand] = aim->valid[hand] != 0;
+            l_shared.aim.pose[hand].yaw_deg = clampf(aim->pose[hand].yaw_deg, -180.0f, 180.0f);
+            l_shared.aim.pose[hand].pitch_deg = clampf(aim->pose[hand].pitch_deg, -89.0f, 89.0f);
+            l_shared.aim.pose[hand].roll_deg = clampf(aim->pose[hand].roll_deg, -180.0f, 180.0f);
+            l_shared.aim.pose[hand].x = clampf(aim->pose[hand].x, -10.0f, 10.0f);
+            l_shared.aim.pose[hand].y = clampf(aim->pose[hand].y, -10.0f, 10.0f);
+            l_shared.aim.pose[hand].z = clampf(aim->pose[hand].z, -10.0f, 10.0f);
+            l_shared.aim.at_canvas[hand] = aim->at_canvas[hand] != 0;
+            l_shared.aim.canvas_x[hand] = clampf(aim->canvas_x[hand], -10000.0f, 10000.0f);
+            l_shared.aim.canvas_y[hand] = clampf(aim->canvas_y[hand], -10000.0f, 10000.0f);
+        }
     }
     unlock();
     return M64ERR_SUCCESS;

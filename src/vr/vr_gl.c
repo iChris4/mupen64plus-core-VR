@@ -66,6 +66,11 @@ void vr_gl_flush(void)
     glFlush();
 }
 
+void *vr_gl_current_context(void)
+{
+    return (void *) wglGetCurrentContext();
+}
+
 void vr_gl_disable_srgb_write(void)
 {
     /* Swapchain images are sRGB: the plugin's output is already gamma encoded and
@@ -212,8 +217,7 @@ typedef void (APIENTRY *vr_glCopyImageSubData_t)(GLuint src, GLenum src_target, 
                                                  GLint dst_level, GLint dst_x, GLint dst_y, GLint dst_z,
                                                  GLsizei width, GLsizei height, GLsizei depth);
 
-int vr_gl_copy_image(uint32_t source, uint32_t *copy, unsigned int *copy_width, unsigned int *copy_height,
-                     unsigned int width, unsigned int height)
+static vr_glCopyImageSubData_t vr_gl_copy_image_sub_data(void)
 {
     static vr_glCopyImageSubData_t copy_image = NULL;
     static int looked_up = 0;
@@ -222,6 +226,27 @@ int vr_gl_copy_image(uint32_t source, uint32_t *copy, unsigned int *copy_width, 
         copy_image = (vr_glCopyImageSubData_t) (void (*)(void)) wglGetProcAddress("glCopyImageSubData");
         looked_up = 1;
     }
+    return copy_image;
+}
+
+int vr_gl_copy_region(uint32_t source, int source_x, int source_y, uint32_t destination, int destination_x,
+                      int destination_y, unsigned int width, unsigned int height)
+{
+    vr_glCopyImageSubData_t copy_image = vr_gl_copy_image_sub_data();
+
+    if (copy_image == NULL || source == 0 || destination == 0 || width == 0 || height == 0)
+        return 0;
+    while (glGetError() != GL_NO_ERROR) {}
+    copy_image(source, GL_TEXTURE_2D, 0, source_x, source_y, 0, destination, GL_TEXTURE_2D, 0, destination_x,
+               destination_y, 0, (GLsizei) width, (GLsizei) height, 1);
+    return glGetError() == GL_NO_ERROR;
+}
+
+int vr_gl_copy_image(uint32_t source, uint32_t *copy, unsigned int *copy_width, unsigned int *copy_height,
+                     unsigned int width, unsigned int height)
+{
+    vr_glCopyImageSubData_t copy_image = vr_gl_copy_image_sub_data();
+
     if (copy_image == NULL || source == 0 || width == 0 || height == 0)
         return 0;
 
@@ -435,6 +460,11 @@ void vr_gl_get_version(int *major, int *minor)
 
 void vr_gl_flush(void) {}
 
+void *vr_gl_current_context(void)
+{
+    return NULL;
+}
+
 void vr_gl_disable_srgb_write(void) {}
 
 int vr_gl_sim_create_textures(uint32_t *names, unsigned int count, unsigned int width, unsigned int height)
@@ -451,6 +481,14 @@ void vr_gl_sim_delete_textures(uint32_t *names, unsigned int count)
 int vr_gl_sim_write_bmp(uint32_t name, unsigned int width, unsigned int height, const char *path)
 {
     (void) name; (void) width; (void) height; (void) path;
+    return 0;
+}
+
+int vr_gl_copy_region(uint32_t source, int source_x, int source_y, uint32_t destination, int destination_x,
+                      int destination_y, unsigned int width, unsigned int height)
+{
+    (void) source; (void) source_x; (void) source_y; (void) destination; (void) destination_x;
+    (void) destination_y; (void) width; (void) height;
     return 0;
 }
 

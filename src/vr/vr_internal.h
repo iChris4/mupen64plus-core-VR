@@ -93,6 +93,9 @@ struct vr_xr_functions {
     PFN_xrGetActionStateVector2f GetActionStateVector2f;
     PFN_xrApplyHapticFeedback ApplyHapticFeedback;
     PFN_xrStopHapticFeedback StopHapticFeedback;
+    /* the aim poses of the VR menu's laser pointers */
+    PFN_xrCreateActionSpace CreateActionSpace;
+    PFN_xrLocateSpace LocateSpace;
 };
 
 enum vr_tracking_mode {
@@ -119,7 +122,8 @@ struct vr_config {
 enum {
     VR_HAND_A = 1 << 0,
     VR_HAND_B = 1 << 1,
-    VR_HAND_MENU = 1 << 2
+    VR_HAND_MENU = 1 << 2,
+    VR_HAND_LEFT_STICK = 1 << 3     /* the left thumbstick's click: the VR menu */
 };
 
 struct vr_hands {
@@ -127,6 +131,8 @@ struct vr_hands {
     float trigger[2];           /* [left, right], 0 to 1 */
     float grip[2];
     unsigned int buttons;       /* VR_HAND_* */
+    int aim_valid[2];           /* the aim pose (the VR menu's laser) is known */
+    XrPosef aim[2];             /* in the LOCAL reference space, -Z along the laser */
 };
 
 #define VR_MAX_SWAPCHAIN_IMAGES 8
@@ -156,6 +162,7 @@ struct vr_state {
     uint32_t acquired_index[2];
     int acquired[2];
     int released_once[2];       /* an image holds content, so the swapchain may be referenced */
+    int stand_in_released[2];   /* the core released an image without content, for stand-in layers */
 
     /* frame loop */
     int frame_begun;            /* xrBeginFrame called, xrEndFrame pending */
@@ -174,6 +181,10 @@ struct vr_state {
     int home_valid;
     XrPosef home;
     volatile int recenter_requested;
+    uint64_t recenters;         /* homes set by a recenter, counted (the VR menu places itself again) */
+    /* the head the pictures are rendered from (an agent's when it set one), LOCAL space */
+    int head_valid;
+    XrPosef head;
 
     struct vr_config cfg;
 
@@ -188,6 +199,12 @@ extern struct vr_xr_functions g_xr;
 void vr_config_load(struct vr_config *cfg);
 int vr_config_reload_live(struct vr_config *cfg);
 
+/* vr_session.c */
+/* An eye's swapchain may be named by a stand-in layer: an image of it was
+ * released, by the plugin or else by the core now (an image without content,
+ * outside any picture). 0 while the plugin holds an image of it. */
+int vr_eye_stand_in_ready(int eye);
+
 /* vr_views.c */
 void vr_views_reset(void);
 void vr_views_update(const XrView views[2], XrViewStateFlags flags);
@@ -197,12 +214,16 @@ XrPosef vr_screen_pose(void);
 int vr_gl_fill_binding(void *binding_storage, size_t storage_size, const void **binding_out);
 void vr_gl_get_version(int *major, int *minor);
 void vr_gl_flush(void);
+void *vr_gl_current_context(void);   /* for logs: the GL context current now */
 void vr_gl_disable_srgb_write(void);
 int vr_gl_sim_create_textures(uint32_t *names, unsigned int count, unsigned int width, unsigned int height);
 void vr_gl_sim_delete_textures(uint32_t *names, unsigned int count);
 int vr_gl_sim_write_bmp(uint32_t name, unsigned int width, unsigned int height, const char *path);
 int vr_gl_copy_image(uint32_t source, uint32_t *copy, unsigned int *copy_width, unsigned int *copy_height,
                      unsigned int width, unsigned int height);
+/* A raw copy of a part of a 2D texture into another (glCopyImageSubData). */
+int vr_gl_copy_region(uint32_t source, int source_x, int source_y, uint32_t destination, int destination_x,
+                      int destination_y, unsigned int width, unsigned int height);
 int vr_gl_read_rgba(uint32_t texture, void *pixels);
 /* The area (x, y, width, height; GL's bottom-up rows) of a texture of
  * texture_width x texture_height, scaled down on the GPU to out_width x
@@ -228,6 +249,32 @@ void vr_input_session_end(void);    /* ... is about to be destroyed */
 void vr_input_instance_end(void);   /* the instance is destroyed, its actions with it */
 void vr_input_profile_changed(void);
 void vr_input_idle(void);           /* emulation is paused */
+/* The controllers for the VR menu, read now (or within a millisecond): 0 when
+ * they can't be read (not focused, no actions). */
+int vr_input_menu_hands(struct vr_hands *hands);
+/* The VR menu opened: the game's vibration stops. */
+void vr_input_menu_opened(void);
+/* A vibration of one hand (0 left, 1 right). */
+void vr_input_pulse(int hand, float amplitude, int64_t duration_ns);
+
+/* vr_menu.c: the frontend's menu in the headset (m64p_vr.h, VR_Menu*) */
+void vr_menu_init(void);            /* CoreStartup */
+void vr_menu_session_begin(void);   /* a session (or the simulated one) was created */
+void vr_menu_session_end(void);     /* ... is about to be destroyed, the context current */
+/* A headset frame was begun: the menu's input, the frontend's callback and
+ * its drawing, before the frame ends. */
+void vr_menu_frame(void);
+/* The menu's composition layers for the frame being ended, after the game's
+ * screen_quads quad layers (0 to 2: the flat screen's, from the eyes'
+ * swapchains), stand-ins first for the screen quads not there (see
+ * vr_end_frame). Returns how many were written (at most max). */
+uint32_t vr_menu_layers(const XrCompositionLayerBaseHeader **layers, uint32_t max, uint32_t screen_quads);
+/* The VR controllers are kept from the game (the menu is open, or a button
+ * pressed meanwhile is still held). */
+int vr_menu_withholds(void);
+/* A point of the open menu's canvas (pixels from the top left) in the LOCAL
+ * space; 0 while the menu is closed. */
+int vr_menu_canvas_point(float x, float y, XrVector3f *point);
 
 /* vr_agent.c: the agent server's head, VR controller inputs, session
  * summary and eye picture copies (api/m64p_agent.h) */
@@ -243,6 +290,10 @@ int vr_agent_head(float yaw_pitch_roll_deg[3], float position[3]);
 XrQuaternionf vr_agent_rotation(const float yaw_pitch_roll_deg[3]);
 /* The agent's VR controller inputs (1), or none (0). */
 int vr_agent_hands(struct vr_hands *hands);
+/* The agent's aim poses replace the hands' (1), or none (0). */
+int vr_agent_aim(struct vr_hands *hands);
+/* Agent_SetEyeCapture is on: copy pictures for the agent. */
+int vr_agent_capturing(void);
 
 /* vr_session.c */
 int vr_xr_check(XrResult result, const char *what);

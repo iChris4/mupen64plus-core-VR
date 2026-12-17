@@ -277,7 +277,9 @@ static int vr_load_action_functions(XrInstance instance)
         && VR_LOAD(instance, GetActionStateFloat)
         && VR_LOAD(instance, GetActionStateVector2f)
         && VR_LOAD(instance, ApplyHapticFeedback)
-        && VR_LOAD(instance, StopHapticFeedback);
+        && VR_LOAD(instance, StopHapticFeedback)
+        && VR_LOAD(instance, CreateActionSpace)
+        && VR_LOAD(instance, LocateSpace);
 }
 
 static int vr_create_instance(void)
@@ -451,6 +453,7 @@ static int vr_create_session(m64p_vr_gfx_api api, const void *binding)
         g_vr.session = XR_NULL_HANDLE;
         return 0;
     }
+    DebugMessage(M64MSG_INFO, "VR: OpenXR session made with GL context %p current", vr_gl_current_context());
 
     memset(&space_info, 0, sizeof(space_info));
     space_info.type = XR_TYPE_REFERENCE_SPACE_CREATE_INFO;
@@ -569,6 +572,7 @@ static void vr_destroy_session(void)
         g_vr.image_count[eye] = 0;
         g_vr.acquired[eye] = 0;
         g_vr.released_once[eye] = 0;
+        g_vr.stand_in_released[eye] = 0;
     }
     if (g_vr.local_space != XR_NULL_HANDLE)
         g_xr.DestroySpace(g_vr.local_space);
@@ -758,13 +762,52 @@ static XrCompositionLayerQuad vr_screen_quad(int eye, XrEyeVisibility visibility
     return quad;
 }
 
+int vr_eye_stand_in_ready(int eye)
+{
+    XrSwapchainImageAcquireInfo acquire_info;
+    XrSwapchainImageWaitInfo wait_info;
+    XrSwapchainImageReleaseInfo release_info;
+    uint32_t index = 0;
+
+    if (eye < 0 || eye > 1)
+        return 0;
+    if (g_vr.released_once[eye] || g_vr.stand_in_released[eye])
+        return 1;
+    if (g_vr.sim || g_vr.swapchain[eye] == XR_NULL_HANDLE || g_vr.acquired[eye])
+        return 0;
+
+    memset(&acquire_info, 0, sizeof(acquire_info));
+    acquire_info.type = XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO;
+    if (!vr_xr_check(g_xr.AcquireSwapchainImage(g_vr.swapchain[eye], &acquire_info, &index),
+                     "xrAcquireSwapchainImage (stand-in)"))
+        return 0;
+    memset(&wait_info, 0, sizeof(wait_info));
+    wait_info.type = XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO;
+    wait_info.timeout = XR_INFINITE_DURATION;
+    vr_xr_check(g_xr.WaitSwapchainImage(g_vr.swapchain[eye], &wait_info), "xrWaitSwapchainImage (stand-in)");
+    memset(&release_info, 0, sizeof(release_info));
+    release_info.type = XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO;
+    if (!vr_xr_check(g_xr.ReleaseSwapchainImage(g_vr.swapchain[eye], &release_info), "xrReleaseSwapchainImage (stand-in)"))
+        return 0;
+    g_vr.stand_in_released[eye] = 1;
+    return 1;
+}
+
+/* SteamVR keeps, for each quad layer's place among a frame's quads (the
+ * first, the second...), the textures it made for the swapchain that used
+ * that place first in the session, and shows no other swapchain's images
+ * there: the menu's panel, in the place where the flat screen had been,
+ * showed the screen's last picture. So each place always gets the same
+ * swapchain: the first two the eyes' (the flat screen's quads), then the
+ * menu's panel or toast, then its beams and ring; when the menu shows without
+ * the flat screen's two quads, stand-ins hold their places (vr_menu_layers). */
 static void vr_end_frame(const m64p_vr_submit *submit)
 {
     XrCompositionLayerProjectionView projection_views[2];
     XrCompositionLayerProjection projection;
     XrCompositionLayerQuad quads[2];
-    const XrCompositionLayerBaseHeader *layers[2];
-    uint32_t layer_count = 0;
+    const XrCompositionLayerBaseHeader *layers[8];
+    uint32_t layer_count = 0, screen_quads = 0;
     XrFrameEndInfo end_info;
     XrResult result;
     int eye;
@@ -807,6 +850,7 @@ static void vr_end_frame(const m64p_vr_submit *submit)
                 quads[1] = vr_screen_quad(1, XR_EYE_VISIBILITY_RIGHT, submit);
                 layers[layer_count++] = (const XrCompositionLayerBaseHeader *) &quads[0];
                 layers[layer_count++] = (const XrCompositionLayerBaseHeader *) &quads[1];
+                screen_quads = 2;
                 break;
             }
             /* fall through: only eye 0 holds a picture */
@@ -815,12 +859,17 @@ static void vr_end_frame(const m64p_vr_submit *submit)
                 break;
             quads[0] = vr_screen_quad(0, XR_EYE_VISIBILITY_BOTH, submit);
             layers[layer_count++] = (const XrCompositionLayerBaseHeader *) &quads[0];
+            screen_quads = 1;
             break;
         case M64VR_LAYER_NONE:
         default:
             break;
         }
     }
+    /* the frontend's menu over the game */
+    if (g_vr.frame_state.shouldRender)
+        layer_count += vr_menu_layers(layers + layer_count, (uint32_t) (sizeof(layers) / sizeof(layers[0])) - layer_count,
+                                      screen_quads);
 
     memset(&end_info, 0, sizeof(end_info));
     end_info.type = XR_TYPE_FRAME_END_INFO;
@@ -1039,6 +1088,8 @@ static int64_t vr_service(int64_t slack_ns)
     now = vr_host_time_ns();
     if (!vr_cycle_begin(due))
         return 0;
+    /* the frontend's menu: its input, drawing and layers */
+    vr_menu_frame();
     /* ended at once, with the newest pictures (see the top of the file) */
     if (!g_vr.picture_new)
         g_vr.frames_repeated++;
@@ -1167,10 +1218,12 @@ EXPORT m64p_error CALL VR_Init(m64p_vr_gfx_api api, const void *binding, m64p_vr
         g_vr.recenter_requested = 0;
         g_vr.acquired[0] = g_vr.acquired[1] = 0;
         g_vr.released_once[0] = g_vr.released_once[1] = 0;
+        g_vr.stand_in_released[0] = g_vr.stand_in_released[1] = 0;
         if (vr_sim_init(info) != M64ERR_SUCCESS)
             return M64ERR_SYSTEM_FAIL;
         vr_input_session_begin();
         vr_agent_session_begin();
+        vr_menu_session_begin();
         return M64ERR_SUCCESS;
     }
 
@@ -1198,6 +1251,7 @@ EXPORT m64p_error CALL VR_Init(m64p_vr_gfx_api api, const void *binding, m64p_vr
 
     vr_input_session_begin();
     vr_agent_session_begin();
+    vr_menu_session_begin();
     vr_poll_events();  /* usually IDLE then READY: the session begins right away */
     return M64ERR_SUCCESS;
 }
@@ -1207,6 +1261,7 @@ EXPORT m64p_error CALL VR_Shutdown(void)
     int i;
 
     if (g_vr.sim) {
+        vr_menu_session_end();
         vr_input_session_end();
         vr_agent_session_end();
         vr_sim_shutdown();
@@ -1214,6 +1269,7 @@ EXPORT m64p_error CALL VR_Shutdown(void)
     }
     if (g_vr.session == XR_NULL_HANDLE)
         return M64ERR_NOT_INIT;
+    vr_menu_session_end();
     vr_agent_session_end();
 
     if (g_vr.frame_begun)
