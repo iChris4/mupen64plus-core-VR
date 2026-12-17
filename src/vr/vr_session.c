@@ -31,12 +31,24 @@
  * only shortly before the runtime is expected to return from it, so it never
  * holds emulation for long.
  *
- *   gfx.updateScreen -> plugin: acquire, draw, release, VR_Submit -> xrEndFrame
- *                       of the open frame, if any
+ * A frame is ended as soon as it is begun, with the newest pictures, never
+ * held open for the game's next one: SteamVR takes the time from xrWaitFrame
+ * to xrEndFrame for the application's frame time. And xrWaitFrame must come
+ * before the runtime's wake-up point: SteamVR returns at once to a later call,
+ * with the next display time it can still make, and takes the frame for a
+ * late one; the next call, counted from that late return, is as late, until
+ * the margin grows (vr_note_wait). Frames held open, then late, had SteamVR
+ * throttle F-Zero X to a quarter of 90 Hz while the game made 60 pictures a
+ * second.
+ *
+ *   gfx.updateScreen -> plugin: acquire, draw, release, VR_Submit, which keeps
+ *                       the pictures for the next frame
  *   frames the plugin presents nothing new for show its last pictures again,
  *   which the compositor reprojects
  *
- * The submitted pose is always the one the plugin rendered with. */
+ * The views are located for the display time of the next frame, which shows
+ * the pictures drawn from them. The submitted pose is always the one the
+ * plugin rendered with. */
 
 #define M64P_CORE_PROTOTYPES 1
 
@@ -74,6 +86,18 @@ static struct {
     int64_t held_ns;            /* emulation held by xrWaitFrame at a VI */
     int64_t longest_gap_ns;     /* between two frames ended */
     int64_t last_end_ns;
+    uint64_t waits, waits_at_once;  /* xrWaitFrame calls; those that returned within 0.5 ms */
+    int64_t blocked_ns;         /* in xrWaitFrame */
+    uint64_t steps[5];          /* display time advance from the previous frame, in display periods: 1, 2, 3, 4 or more (0: other) */
+    int64_t open_ns, open_max_ns;   /* from xrWaitFrame's return to xrEndFrame */
+    uint64_t open_late;         /* frames ended more than a display period after xrWaitFrame returned */
+    int64_t busy_ns, busy_max_ns;   /* emulation between two speed limiter sleeps */
+    int64_t end_ns, end_max_ns;     /* in xrEndFrame */
+    int64_t image_ns, image_max_ns; /* in xrAcquireSwapchainImage and xrWaitSwapchainImage */
+    uint64_t images;
+    int64_t pace_exit_ns;       /* when the last speed limiter sleep ended */
+    int64_t picture_ns, picture_max_ns;  /* from VR_GetFrame to VR_Submit */
+    int64_t picture_start_ns;
 } l_stats;
 
 /* When the [VR] keys that can change while a game runs are read again */
@@ -558,8 +582,10 @@ static void vr_destroy_session(void)
     g_vr.lost = 0;
     g_vr.frame_begun = 0;
     g_vr.have_last_submit = 0;
+    g_vr.picture_new = 0;
     g_vr.last_wait_host_ns = 0;
     g_vr.cadence_ns = 0;
+    g_vr.wait_margin_ns = 0;
 }
 
 /* ----------------------------------------------------------------- events */
@@ -686,10 +712,11 @@ static int vr_wait_begin_frame(void)
 
     g_vr.frame_begun = 1;
     g_vr.frame_state = frame_state;
-    g_vr.frame.display_time = frame_state.predictedDisplayTime;
+    /* pictures drawn from these views are shown by the next frame */
+    g_vr.frame.display_time = frame_state.predictedDisplayTime + frame_state.predictedDisplayPeriod;
     g_vr.frame.display_period = frame_state.predictedDisplayPeriod;
     if (frame_state.shouldRender)
-        vr_locate_views(frame_state.predictedDisplayTime);
+        vr_locate_views(g_vr.frame.display_time);
     return 1;
 }
 
@@ -817,8 +844,13 @@ static void vr_end_frame(const m64p_vr_submit *submit)
 
 /* ------------------------------------------------------------- scheduling */
 
-/* xrWaitFrame is called this long before it is expected to return */
+/* xrWaitFrame is called at least this long before it is expected to return */
 #define VR_WAIT_MARGIN_NS 2000000LL
+
+static int64_t vr_wait_margin_ns(void)
+{
+    return g_vr.wait_margin_ns > 0 ? g_vr.wait_margin_ns : VR_WAIT_MARGIN_NS;
+}
 
 static int64_t vr_display_period_ns(void)
 {
@@ -838,20 +870,32 @@ static int64_t vr_cycle_due_ns(void)
 {
     if (g_vr.last_wait_host_ns == 0)
         return 0;
-    return g_vr.last_wait_host_ns + (g_vr.cadence_ns > 0 ? g_vr.cadence_ns : vr_display_period_ns()) - VR_WAIT_MARGIN_NS;
+    return g_vr.last_wait_host_ns + (g_vr.cadence_ns > 0 ? g_vr.cadence_ns : vr_display_period_ns()) - vr_wait_margin_ns();
 }
 
 /* The runtime's cadence, learnt from xrWaitFrame. When it blocked, the runtime
  * set the pace and the time between returns is its cadence (a throttling
  * runtime returns every other display period); when it returned at once, the
- * frame was late and the cadence is shorter than assumed. */
-static void vr_note_wait(int64_t called_ns, int64_t previous_ns)
+ * frame was late and the cadence is shorter than assumed.
+ *
+ * And how early to call it. A call that returned at once although it was
+ * made when due came after the runtime's wake-up point: SteamVR then returns
+ * the next display time it can still make and takes the frame for a late one,
+ * and enough late frames have it throttle the application to half or a
+ * quarter of the display rate. The next return is as late, so the margin
+ * grows until calls block a little; one that blocked long held emulation for
+ * nothing, and the margin shrinks, as it does when the call returned the
+ * display time of the previous frame again (too early for a runtime that does
+ * not block). A call the emulation made late tells nothing. */
+static void vr_note_wait(int64_t called_ns, int64_t previous_ns, int64_t due_ns, int display_advanced)
 {
     const int64_t period = vr_display_period_ns();
     const int64_t returned_ns = g_vr.last_wait_host_ns;
+    const int64_t blocked = returned_ns - called_ns;
     int64_t cadence = g_vr.cadence_ns > 0 ? g_vr.cadence_ns : period;
+    int64_t margin = vr_wait_margin_ns();
 
-    if (returned_ns - called_ns > 500000 && previous_ns > 0) {
+    if (blocked > 500000 && previous_ns > 0) {
         const int64_t interval = returned_ns - previous_ns;
         if (interval > period / 2 && interval < 4 * period)
             cadence += (interval - cadence) / 4;
@@ -859,12 +903,24 @@ static void vr_note_wait(int64_t called_ns, int64_t previous_ns)
         cadence = (cadence + period) / 2;
     }
     g_vr.cadence_ns = cadence < period ? period : cadence;
+
+    if (!display_advanced)
+        margin -= 1000000;
+    else if (previous_ns > 0 && called_ns <= due_ns + 1000000) {
+        if (blocked < 500000)
+            margin += 1000000;
+        else if (blocked > 3000000)
+            margin -= 500000;
+    }
+    if (margin > g_vr.cadence_ns * 3 / 4)
+        margin = g_vr.cadence_ns * 3 / 4;
+    g_vr.wait_margin_ns = margin < VR_WAIT_MARGIN_NS ? VR_WAIT_MARGIN_NS : margin;
 }
 
 static void vr_log_stats(int64_t now)
 {
     double seconds;
-    int64_t last_end;
+    int64_t last_end, pace_exit, picture_start;
 
     if (l_stats.start_ns == 0) {
         l_stats.start_ns = now;
@@ -877,37 +933,87 @@ static void vr_log_stats(int64_t now)
                  "longest gap between frames %.1f ms, xrWaitFrame held emulation %.1f ms/s",
                  (double) l_stats.frames / seconds, (double) g_vr.cadence_ns / 1e6, (double) l_stats.pictures / seconds,
                  (double) l_stats.vis / seconds, (double) l_stats.longest_gap_ns / 1e6, (double) l_stats.held_ns / 1e6 / seconds);
+    DebugMessage(M64MSG_INFO, "VR: display period %.1f ms; xrWaitFrame called %.1f ms early, blocked %.1f ms on average, %.0f%% returned at once; "
+                 "display time steps of 1/2/3/4+ periods: %llu/%llu/%llu/%llu; frames open %.1f ms on average, %.1f at most, "
+                 "%llu over a period; xrEndFrame %.2f ms on average, %.1f at most; swapchain image waits %.2f ms on average, "
+                 "%.1f at most; pictures %.1f ms from VR_GetFrame to VR_Submit on average, %.1f at most; "
+                 "emulation busy %.0f%% of the time, %.1f ms at most between sleeps",
+                 (double) vr_display_period_ns() / 1e6, (double) vr_wait_margin_ns() / 1e6,
+                 l_stats.waits ? (double) l_stats.blocked_ns / 1e6 / (double) l_stats.waits : 0.0,
+                 l_stats.waits ? 100.0 * (double) l_stats.waits_at_once / (double) l_stats.waits : 0.0,
+                 (unsigned long long) l_stats.steps[1], (unsigned long long) l_stats.steps[2],
+                 (unsigned long long) l_stats.steps[3], (unsigned long long) l_stats.steps[4],
+                 l_stats.frames ? (double) l_stats.open_ns / 1e6 / (double) l_stats.frames : 0.0,
+                 (double) l_stats.open_max_ns / 1e6, (unsigned long long) l_stats.open_late,
+                 l_stats.frames ? (double) l_stats.end_ns / 1e6 / (double) l_stats.frames : 0.0,
+                 (double) l_stats.end_max_ns / 1e6,
+                 l_stats.images ? (double) l_stats.image_ns / 1e6 / (double) l_stats.images : 0.0,
+                 (double) l_stats.image_max_ns / 1e6,
+                 l_stats.pictures ? (double) l_stats.picture_ns / 1e6 / (double) l_stats.pictures : 0.0,
+                 (double) l_stats.picture_max_ns / 1e6,
+                 100.0 * (double) l_stats.busy_ns / (double) (now - l_stats.start_ns), (double) l_stats.busy_max_ns / 1e6);
     last_end = l_stats.last_end_ns;
+    pace_exit = l_stats.pace_exit_ns;
+    picture_start = l_stats.picture_start_ns;
     memset(&l_stats, 0, sizeof(l_stats));
     l_stats.start_ns = now;
     l_stats.last_end_ns = last_end;
+    l_stats.pace_exit_ns = pace_exit;
+    l_stats.picture_start_ns = picture_start;
 }
 
 static void vr_cycle_end(const m64p_vr_submit *submit)
 {
-    int64_t now;
+    int64_t now = vr_host_time_ns();
 
+    if (g_vr.last_wait_host_ns > 0) {
+        const int64_t open = now - g_vr.last_wait_host_ns;
+        l_stats.open_ns += open;
+        if (open > l_stats.open_max_ns)
+            l_stats.open_max_ns = open;
+        if (open > vr_display_period_ns())
+            l_stats.open_late++;
+    }
     if (g_vr.sim)
         vr_sim_end_frame();
     else
         vr_end_frame(submit);
-    now = vr_host_time_ns();
+    {
+        const int64_t ended = vr_host_time_ns();
+        l_stats.end_ns += ended - now;
+        if (ended - now > l_stats.end_max_ns)
+            l_stats.end_max_ns = ended - now;
+        now = ended;
+    }
     l_stats.frames++;
     if (l_stats.last_end_ns > 0 && now - l_stats.last_end_ns > l_stats.longest_gap_ns)
         l_stats.longest_gap_ns = now - l_stats.last_end_ns;
     l_stats.last_end_ns = now;
 }
 
-static int vr_cycle_begin(void)
+static int vr_cycle_begin(int64_t due_ns)
 {
     const int64_t called = vr_host_time_ns();
     const int64_t previous = g_vr.last_wait_host_ns;
+    const XrTime previous_display = g_vr.frame_state.predictedDisplayTime;
     const int begun = g_vr.sim ? vr_sim_wait_begin() : vr_wait_begin_frame();
 
-    if (g_vr.last_wait_host_ns == previous)
+    if (g_vr.last_wait_host_ns == previous) {
         g_vr.last_wait_host_ns = vr_host_time_ns();  /* xrWaitFrame failed: try again a period later */
-    else
-        vr_note_wait(called, previous);
+    } else {
+        const int64_t blocked = g_vr.last_wait_host_ns - called;
+        const int64_t period = vr_display_period_ns();
+        l_stats.waits++;
+        l_stats.blocked_ns += blocked > 0 ? blocked : 0;
+        if (blocked < 500000)
+            l_stats.waits_at_once++;
+        if (previous_display > 0 && g_vr.frame_state.predictedDisplayTime > previous_display) {
+            const int64_t steps = ((int64_t) (g_vr.frame_state.predictedDisplayTime - previous_display) + period / 2) / period;
+            l_stats.steps[steps >= 4 ? 4 : steps >= 1 ? steps : 0]++;
+        }
+        vr_note_wait(called, previous, due_ns,
+                     previous_display == 0 || g_vr.frame_state.predictedDisplayTime > previous_display);
+    }
     return begun;
 }
 
@@ -915,7 +1021,7 @@ static int vr_cycle_begin(void)
  * blocked. */
 static int64_t vr_service(int64_t slack_ns)
 {
-    int64_t now;
+    int64_t now, due;
 
     if (!g_vr.sim) {
         if (g_vr.session == XR_NULL_HANDLE)
@@ -926,17 +1032,18 @@ static int64_t vr_service(int64_t slack_ns)
         return 0;
     now = vr_host_time_ns();
     vr_log_stats(now);
-    if (now + slack_ns < vr_cycle_due_ns())
+    due = vr_cycle_due_ns();
+    if (now + slack_ns < due)
         return 0;
 
-    if (g_vr.frame_begun) {
-        /* nothing new since this frame began: the last pictures again */
-        g_vr.frames_repeated++;
-        vr_cycle_end(g_vr.have_last_submit ? &g_vr.last_submit : NULL);
-    }
     now = vr_host_time_ns();
-    if (!vr_cycle_begin())
+    if (!vr_cycle_begin(due))
         return 0;
+    /* ended at once, with the newest pictures (see the top of the file) */
+    if (!g_vr.picture_new)
+        g_vr.frames_repeated++;
+    g_vr.picture_new = 0;
+    vr_cycle_end(g_vr.have_last_submit ? &g_vr.last_submit : NULL);
     return g_vr.last_wait_host_ns > now ? g_vr.last_wait_host_ns - now : 0;
 }
 
@@ -963,7 +1070,7 @@ void vr_frame_tick(int speed_limited)
     l_stats.vis++;
     /* Without the speed limiter (fast forward), only once the frame is due,
      * so that xrWaitFrame does not hold emulation at all */
-    l_stats.held_ns += vr_service(speed_limited ? 0 : -VR_WAIT_MARGIN_NS);
+    l_stats.held_ns += vr_service(speed_limited ? 0 : -vr_wait_margin_ns());
 }
 
 int vr_pace_ms(double ms)
@@ -973,6 +1080,12 @@ int vr_pace_ms(double ms)
     if (!g_vr.sim && g_vr.session == XR_NULL_HANDLE)
         return 0;
     now = vr_host_time_ns();
+    if (l_stats.pace_exit_ns > 0) {
+        const int64_t busy = now - l_stats.pace_exit_ns;
+        l_stats.busy_ns += busy;
+        if (busy > l_stats.busy_max_ns)
+            l_stats.busy_max_ns = busy;
+    }
     deadline = now + (int64_t) (ms * 1e6);
     for (;;) {
         int64_t wake = deadline;
@@ -989,6 +1102,7 @@ int vr_pace_ms(double ms)
             break;
         /* else the frame is due within a millisecond: the next vr_service waits for it */
     }
+    l_stats.pace_exit_ns = vr_host_time_ns();
     return 1;
 }
 
@@ -1043,9 +1157,11 @@ EXPORT m64p_error CALL VR_Init(m64p_vr_gfx_api api, const void *binding, m64p_vr
     memset(&l_stats, 0, sizeof(l_stats));
     g_vr.last_wait_host_ns = 0;
     g_vr.cadence_ns = 0;
+    g_vr.wait_margin_ns = 0;
     if (vr_sim_requested()) {
         g_vr.frame_begun = 0;
         g_vr.have_last_submit = 0;
+        g_vr.picture_new = 0;
         g_vr.frames_ended = 0;
         g_vr.frames_repeated = 0;
         g_vr.recenter_requested = 0;
@@ -1069,6 +1185,7 @@ EXPORT m64p_error CALL VR_Init(m64p_vr_gfx_api api, const void *binding, m64p_vr
     vr_views_reset();
     g_vr.frame_begun = 0;
     g_vr.have_last_submit = 0;
+    g_vr.picture_new = 0;
     g_vr.frames_ended = 0;
     g_vr.frames_repeated = 0;
     g_vr.recenter_requested = 0;
@@ -1151,9 +1268,11 @@ EXPORT m64p_error CALL VR_GetFrame(m64p_vr_frame *frame)
     if (g_vr.session == XR_NULL_HANDLE && !g_vr.sim)
         return M64ERR_INVALID_STATE;
 
+    if (l_stats.picture_start_ns == 0)
+        l_stats.picture_start_ns = vr_host_time_ns();
     *frame = g_vr.frame;
     frame->size = sizeof(m64p_vr_frame);
-    if (g_vr.sim || (g_vr.frame_begun && g_vr.frame_state.shouldRender))
+    if (g_vr.sim || g_vr.frame_state.shouldRender)
         frame->flags |= M64VR_FRAME_SHOULD_RENDER;
     else
         frame->flags &= ~M64VR_FRAME_SHOULD_RENDER;
@@ -1174,6 +1293,8 @@ EXPORT m64p_error CALL VR_AcquireImage(int eye, uint64_t *image)
         return M64ERR_INVALID_STATE;
 
     if (!g_vr.acquired[eye]) {
+        const int64_t start = vr_host_time_ns();
+        int64_t waited;
         memset(&acquire_info, 0, sizeof(acquire_info));
         acquire_info.type = XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO;
         if (!vr_xr_check(g_xr.AcquireSwapchainImage(g_vr.swapchain[eye], &acquire_info, &index), "xrAcquireSwapchainImage"))
@@ -1185,6 +1306,11 @@ EXPORT m64p_error CALL VR_AcquireImage(int eye, uint64_t *image)
             return M64ERR_SYSTEM_FAIL;
         g_vr.acquired[eye] = 1;
         g_vr.acquired_index[eye] = index;
+        waited = vr_host_time_ns() - start;
+        l_stats.image_ns += waited;
+        l_stats.images++;
+        if (waited > l_stats.image_max_ns)
+            l_stats.image_max_ns = waited;
     }
 
     *image = g_vr.image_name[eye][g_vr.acquired_index[eye]];
@@ -1226,10 +1352,16 @@ EXPORT m64p_error CALL VR_Submit(const m64p_vr_submit *submit)
     g_vr.last_submit.size = sizeof(m64p_vr_submit);
     g_vr.have_last_submit = 1;
     l_stats.pictures++;
+    if (l_stats.picture_start_ns > 0) {
+        const int64_t picture = vr_host_time_ns() - l_stats.picture_start_ns;
+        l_stats.picture_ns += picture;
+        if (picture > l_stats.picture_max_ns)
+            l_stats.picture_max_ns = picture;
+        l_stats.picture_start_ns = 0;
+    }
+    g_vr.picture_new = 1;
     vr_agent_submitted(submit);
-    /* into the open frame; otherwise the next one shows it */
-    if (g_vr.frame_begun)
-        vr_cycle_end(&g_vr.last_submit);
+    /* the next frame shows it */
     return M64ERR_SUCCESS;
 }
 
