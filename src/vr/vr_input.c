@@ -486,10 +486,10 @@ static void vr_stick(float x, float y, int *out_x, int *out_y)
 
 /* The menu button: Start when tapped, recentre when held. Neither while the
  * VR menu keeps the controllers from the game (its left menu button closes
- * it): a press then is never a tap. */
-static void vr_menu_button(int64_t now)
+ * it): a press then is never a tap. The game's view of the hands. */
+static void vr_menu_button(const struct vr_hands *hands, int64_t now)
 {
-    const int down = (l_in.hands.buttons & VR_HAND_MENU) != 0;
+    const int down = (hands->buttons & VR_HAND_MENU) != 0;
 
     if (vr_menu_withholds()) {
         l_in.menu_down = down;
@@ -511,9 +511,8 @@ static void vr_menu_button(int64_t now)
     l_in.menu_down = down;
 }
 
-static void vr_map(int64_t now)
+static void vr_map(const struct vr_hands *hands, int64_t now)
 {
-    const struct vr_hands *hands = &l_in.hands;
     BUTTONS keys;
     int dpad, right, left, up, down, x, y;
 
@@ -551,6 +550,7 @@ static void vr_map(int64_t now)
 static void vr_input_update(void)
 {
     const int64_t now = vr_host_time_ns();
+    struct vr_hands game;
     int readable;
 
     if (l_in.last_update_ns != 0 && now - l_in.last_update_ns < VR_UPDATE_NS)
@@ -572,14 +572,18 @@ static void vr_input_update(void)
         readable = 1;
     l_in.readable = readable;
 
+    /* the VR menu reads the hands as they are; the game, without what was
+     * held when the menu closed */
+    game = l_in.hands;
+    vr_menu_keep_from_game(&game);
     if (readable) {
-        vr_menu_button(now);
+        vr_menu_button(&game, now);
     } else {
         /* nothing pressed, and a menu press cut short is no tap */
         l_in.menu_down = 0;
         l_in.start_until_ns = 0;
     }
-    vr_map(now);
+    vr_map(&game, now);
 
     if (l_in.rumbling && now - l_in.rumble_ns >= VR_RUMBLE_RENEW_NS) {
         vr_haptic(g_vr.cfg.controller_rumble, VR_RUMBLE_NS);

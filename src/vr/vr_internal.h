@@ -269,9 +269,14 @@ void vr_menu_frame(void);
  * swapchains), stand-ins first for the screen quads not there (see
  * vr_end_frame). Returns how many were written (at most max). */
 uint32_t vr_menu_layers(const XrCompositionLayerBaseHeader **layers, uint32_t max, uint32_t screen_quads);
-/* The VR controllers are kept from the game (the menu is open, or a button
- * pressed meanwhile is still held). */
+/* The VR controllers are kept from the game: the menu is open. */
 int vr_menu_withholds(void);
+/* The game's view of the controllers, from a copy of the hands as read:
+ * nothing while the menu is open; once it has closed, each input held then
+ * (the click or button that closed it, a finger resting on a grip) stays
+ * released for the game until the hand lets it go, and the others play at
+ * once. */
+void vr_menu_keep_from_game(struct vr_hands *hands);
 /* A point of the open menu's canvas (pixels from the top left) in the LOCAL
  * space; 0 while the menu is closed. */
 int vr_menu_canvas_point(float x, float y, XrVector3f *point);
