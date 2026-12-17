@@ -48,6 +48,7 @@ void vr_set_core_defaults(void)
     int bSaveConfig = 0;
 
     vr_agent_init();
+    vr_menu_init();
 
     if (ConfigOpenSection("VR", &l_VRConfig) != M64ERR_SUCCESS || l_VRConfig == NULL)
     {

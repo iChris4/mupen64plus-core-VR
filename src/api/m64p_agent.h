@@ -433,6 +433,7 @@ EXPORT m64p_error CALL Agent_SetVRHead(const m64p_agent_head *head);
 #define M64P_AGENT_HAND_A    0x1u
 #define M64P_AGENT_HAND_B    0x2u
 #define M64P_AGENT_HAND_MENU 0x4u
+#define M64P_AGENT_HAND_LEFT_STICK 0x8u   /* the left thumbstick's click: opens and closes the VR menu */
 
 /* The VR controllers' inputs, as the core reads them for the N64
  * controller they play as ([VR] ControllerPort). */
@@ -500,6 +501,62 @@ typedef struct {
 typedef m64p_error (*ptr_Agent_ReadEye)(int eye, void *pixels, size_t size, m64p_agent_eye_info *info);
 #if defined(M64P_CORE_PROTOTYPES)
 EXPORT m64p_error CALL Agent_ReadEye(int eye, void *pixels, size_t size, m64p_agent_eye_info *info);
+#endif
+
+/* The VR controllers' aim (the laser pointers of the VR menu) instead of the
+ * tracked ones, or none (NULL) */
+typedef struct {
+    unsigned int size;          /* sizeof(m64p_agent_aim), set by the caller */
+    int valid[2];               /* [left, right]: this hand's aim is given, else it is not tracked */
+    m64p_agent_head pose[2];    /* from home, as the head: yaw, pitch, roll, then position */
+    int at_canvas[2];           /* aim from the pose's position at a point of the open menu's
+                                 * canvas instead of the pose's angles */
+    float canvas_x[2], canvas_y[2]; /* the point, canvas pixels from the top left */
+} m64p_agent_aim;
+
+/* Any thread. */
+typedef m64p_error (*ptr_Agent_SetVRAim)(const m64p_agent_aim *aim);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_SetVRAim(const m64p_agent_aim *aim);
+#endif
+
+/* The VR menu (api/m64p_vr.h), as of the last headset frame */
+typedef struct {
+    unsigned int size;          /* sizeof(m64p_agent_vr_menu), set by the caller */
+    int callback;               /* a frontend registered its menu */
+    int open;
+    unsigned int open_serial;
+    int toast;                  /* the toast shows */
+    int withheld;               /* the VR controllers are kept from the game */
+    int pick_armed;
+    int pick_hand;              /* -1 none */
+    unsigned int picks;
+    float pick_u, pick_v;
+    int pick_in_picture;
+    int tracked[2];             /* per hand, as m64p_vr_menu_hand */
+    int on_panel[2];
+    float x[2], y[2];
+    unsigned int presses[2];
+    unsigned int releases[2];
+    float wheel[2];
+    float panel_width, panel_height;    /* metres */
+    float panel_distance;       /* from the head when placed, metres */
+    uint64_t drawn;             /* panel images drawn in this session */
+} m64p_agent_vr_menu;
+
+/* Any thread. */
+typedef m64p_error (*ptr_Agent_GetVRMenu)(m64p_agent_vr_menu *menu);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_GetVRMenu(m64p_agent_vr_menu *menu);
+#endif
+
+/* The panel's last image drawn while Agent_SetEyeCapture is on (or, with
+ * the simulated headset, the last one drawn): RGBA as stored, rows
+ * bottom-up, M64VR_MENU_IMAGE_WIDTH x HEIGHT; with pixels NULL, only the
+ * size. Emulation thread. */
+typedef m64p_error (*ptr_Agent_ReadVRMenu)(void *pixels, size_t size, int *width, int *height);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT m64p_error CALL Agent_ReadVRMenu(void *pixels, size_t size, int *width, int *height);
 #endif
 
 /* Agent_ReadEye with the picture scaled down on the GPU to at most max_width

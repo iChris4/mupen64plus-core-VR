@@ -124,6 +124,7 @@ void vr_views_reset(void)
     g_vr.home.orientation.x = g_vr.home.orientation.y = g_vr.home.orientation.z = 0.0f;
     g_vr.home.orientation.w = 1.0f;
     g_vr.home.position.x = g_vr.home.position.y = g_vr.home.position.z = 0.0f;
+    g_vr.head_valid = 0;
     memset(&g_vr.frame, 0, sizeof(g_vr.frame));
     g_vr.frame.size = sizeof(g_vr.frame);
 }
@@ -222,6 +223,8 @@ void vr_views_update(const XrView tracked[2], XrViewStateFlags flags)
             g_vr.home.orientation.w = 1.0f;
             g_vr.home.position.x = g_vr.home.position.y = g_vr.home.position.z = 0.0f;
         }
+        if (g_vr.recenter_requested)
+            g_vr.recenters++;
         g_vr.home_valid = 1;
         g_vr.recenter_requested = 0;
         DebugMessage(M64MSG_INFO, "VR: home set to (%.3f, %.3f, %.3f) m, yaw %.1f deg",
@@ -234,6 +237,9 @@ void vr_views_update(const XrView tracked[2], XrViewStateFlags flags)
         views = posed;
         position_valid = 1;
     }
+    g_vr.head.orientation = head;
+    g_vr.head.position = centre;
+    g_vr.head_valid = 1;
 
     home_inv = q_conj(g_vr.home.orientation);
     head_inv = q_conj(head);

@@ -113,3 +113,51 @@ EXPORT m64p_error CALL Agent_ReadEyeScaled(int eye, int max_width, void *pixels,
     (void) eye; (void) max_width; (void) pixels; (void) size; (void) info;
     return M64ERR_UNSUPPORTED;
 }
+
+EXPORT m64p_error CALL Agent_SetVRAim(const m64p_agent_aim *aim)
+{
+    (void) aim;
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL Agent_GetVRMenu(m64p_agent_vr_menu *menu)
+{
+    (void) menu;
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL Agent_ReadVRMenu(void *pixels, size_t size, int *width, int *height)
+{
+    (void) pixels; (void) size; (void) width; (void) height;
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL VR_MenuSetCallback(m64p_vr_menu_callback callback, void *context)
+{
+    (void) callback; (void) context;
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL VR_MenuSetOpen(int open)
+{
+    (void) open;
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL VR_MenuSetPick(int armed)
+{
+    (void) armed;
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL VR_MenuShowToast(unsigned int ms)
+{
+    (void) ms;
+    return M64ERR_UNSUPPORTED;
+}
+
+EXPORT m64p_error CALL VR_MenuPulse(int hand, float amplitude, unsigned int ms)
+{
+    (void) hand; (void) amplitude; (void) ms;
+    return M64ERR_UNSUPPORTED;
+}

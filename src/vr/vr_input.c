@@ -35,7 +35,11 @@
  * The game's rumble pak vibrates both controllers. The action set lives as
  * long as the instance (bindings can only be suggested before the first
  * attach) and is attached to each session. Everything runs on the emulation
- * thread. */
+ * thread.
+ *
+ * The frontend's VR menu (vr_menu.c) reads them too, with each hand's aim
+ * pose (its laser) and the left thumbstick's click (which opens it), once per
+ * headset frame. While the menu is open, the game gets nothing from them. */
 
 #include <math.h>
 #include <string.h>
@@ -73,6 +77,8 @@ enum vr_action_id {
     VR_ACT_B,
     VR_ACT_MENU,
     VR_ACT_RUMBLE,
+    VR_ACT_AIM,
+    VR_ACT_MENU_TOGGLE,
     VR_ACT_COUNT
 };
 
@@ -92,6 +98,8 @@ static const struct {
     { "b", "B", XR_ACTION_TYPE_BOOLEAN_INPUT },
     { "menu", "Start (hold to recenter)", XR_ACTION_TYPE_BOOLEAN_INPUT },
     { "rumble", "Rumble pak", XR_ACTION_TYPE_VIBRATION_OUTPUT },
+    { "aim", "VR menu pointer", XR_ACTION_TYPE_POSE_INPUT },
+    { "menu_toggle", "VR menu (open, close)", XR_ACTION_TYPE_BOOLEAN_INPUT },
 };
 
 struct vr_binding {
@@ -111,6 +119,9 @@ static const struct vr_binding l_touch[] = {
     { VR_ACT_MENU, "/user/hand/left/input/menu/click" },
     { VR_ACT_RUMBLE, "/user/hand/left/output/haptic" },
     { VR_ACT_RUMBLE, "/user/hand/right/output/haptic" },
+    { VR_ACT_AIM, "/user/hand/left/input/aim/pose" },
+    { VR_ACT_AIM, "/user/hand/right/input/aim/pose" },
+    { VR_ACT_MENU_TOGGLE, "/user/hand/left/input/thumbstick/click" },
 };
 
 /* The Index has no menu button: the left B is Start. */
@@ -126,6 +137,9 @@ static const struct vr_binding l_index[] = {
     { VR_ACT_MENU, "/user/hand/left/input/b/click" },
     { VR_ACT_RUMBLE, "/user/hand/left/output/haptic" },
     { VR_ACT_RUMBLE, "/user/hand/right/output/haptic" },
+    { VR_ACT_AIM, "/user/hand/left/input/aim/pose" },
+    { VR_ACT_AIM, "/user/hand/right/input/aim/pose" },
+    { VR_ACT_MENU_TOGGLE, "/user/hand/left/input/thumbstick/click" },
 };
 
 /* Any controller: select is A on the right hand, B on the left. */
@@ -136,6 +150,8 @@ static const struct vr_binding l_simple[] = {
     { VR_ACT_MENU, "/user/hand/right/input/menu/click" },
     { VR_ACT_RUMBLE, "/user/hand/left/output/haptic" },
     { VR_ACT_RUMBLE, "/user/hand/right/output/haptic" },
+    { VR_ACT_AIM, "/user/hand/left/input/aim/pose" },
+    { VR_ACT_AIM, "/user/hand/right/input/aim/pose" },
 };
 
 /* SteamVR adapts these to other controllers (PSVR2 Sense, Vive, WMR). */
@@ -172,7 +188,9 @@ static struct {
 
     /* per session */
     int active;                 /* the controllers can be read (attached, or simulated) */
+    XrSpace aim_space[2];       /* each hand's aim pose */
     struct vr_hands hands;
+    int readable;               /* the last reading had the controllers */
     int64_t last_update_ns;
     unsigned int held;          /* VR_HELD_* */
     uint32_t n64;               /* the N64 controller, BUTTONS layout */
@@ -195,6 +213,7 @@ static XrPath vr_path(const char *string)
 static void vr_input_clear(void)
 {
     memset(&l_in.hands, 0, sizeof(l_in.hands));
+    l_in.readable = 0;
     l_in.last_update_ns = 0;
     l_in.held = 0;
     l_in.n64 = 0;
@@ -227,6 +246,9 @@ static int vr_create_actions(void)
         return 0;
     }
 
+    l_in.hand_path[0] = vr_path("/user/hand/left");
+    l_in.hand_path[1] = vr_path("/user/hand/right");
+
     for (i = 0; i < VR_ACT_COUNT; ++i) {
         XrActionCreateInfo info;
         memset(&info, 0, sizeof(info));
@@ -234,12 +256,15 @@ static int vr_create_actions(void)
         strcpy(info.actionName, l_actions[i].name);
         strcpy(info.localizedActionName, l_actions[i].localized);
         info.actionType = l_actions[i].type;
+        /* per hand: each hand's aim, and a vibration of one hand */
+        if ((i == VR_ACT_AIM || i == VR_ACT_RUMBLE) && l_in.hand_path[0] != XR_NULL_PATH
+            && l_in.hand_path[1] != XR_NULL_PATH) {
+            info.countSubactionPaths = 2;
+            info.subactionPaths = l_in.hand_path;
+        }
         if (!vr_xr_check(g_xr.CreateAction(l_in.set, &info, &l_in.action[i]), "xrCreateAction"))
             return 0;
     }
-
-    l_in.hand_path[0] = vr_path("/user/hand/left");
-    l_in.hand_path[1] = vr_path("/user/hand/right");
 
     for (i = 0; i < VR_ARRAY_SIZE(l_profiles); ++i) {
         XrInteractionProfileSuggestedBinding profile;
@@ -314,6 +339,29 @@ static void vr_get_vector(int action, float out[2])
     out[1] = state.currentState.y;
 }
 
+/* Each hand's aim pose at the display time of the frame being ended. */
+static void vr_locate_aims(struct vr_hands *hands)
+{
+    const XrSpaceLocationFlags valid = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+    const XrTime time = g_vr.frame_state.predictedDisplayTime;
+    int hand;
+
+    for (hand = 0; hand < 2; ++hand) {
+        XrSpaceLocation location;
+
+        hands->aim_valid[hand] = 0;
+        if (l_in.aim_space[hand] == XR_NULL_HANDLE || time <= 0)
+            continue;
+        memset(&location, 0, sizeof(location));
+        location.type = XR_TYPE_SPACE_LOCATION;
+        if (XR_FAILED(g_xr.LocateSpace(l_in.aim_space[hand], g_vr.local_space, time, &location))
+            || (location.locationFlags & valid) != valid)
+            continue;
+        hands->aim[hand] = location.pose;
+        hands->aim_valid[hand] = 1;
+    }
+}
+
 /* Returns 0 when the controllers can't be read (the session is not focused:
  * headset off, system menu open). */
 static int vr_read_actions(struct vr_hands *hands)
@@ -346,10 +394,14 @@ static int vr_read_actions(struct vr_hands *hands)
         hands->buttons |= VR_HAND_B;
     if (vr_get_bool(VR_ACT_MENU))
         hands->buttons |= VR_HAND_MENU;
+    if (vr_get_bool(VR_ACT_MENU_TOGGLE))
+        hands->buttons |= VR_HAND_LEFT_STICK;
+    vr_locate_aims(hands);
     return 1;
 }
 
-static void vr_haptic(float amplitude, int64_t duration_ns)
+/* Both hands (hand -1), or one. */
+static void vr_haptic_hand(int hand, float amplitude, int64_t duration_ns)
 {
     XrHapticActionInfo info;
     XrHapticVibration vibration;
@@ -359,12 +411,19 @@ static void vr_haptic(float amplitude, int64_t duration_ns)
     memset(&info, 0, sizeof(info));
     info.type = XR_TYPE_HAPTIC_ACTION_INFO;
     info.action = l_in.action[VR_ACT_RUMBLE];
+    if (hand == 0 || hand == 1)
+        info.subactionPath = l_in.hand_path[hand];
     memset(&vibration, 0, sizeof(vibration));
     vibration.type = XR_TYPE_HAPTIC_VIBRATION;
     vibration.duration = duration_ns;
     vibration.frequency = XR_FREQUENCY_UNSPECIFIED;
     vibration.amplitude = amplitude;
     g_xr.ApplyHapticFeedback(g_vr.session, &info, (const XrHapticBaseHeader *) &vibration);
+}
+
+static void vr_haptic(float amplitude, int64_t duration_ns)
+{
+    vr_haptic_hand(-1, amplitude, duration_ns);
 }
 
 static void vr_haptic_stop(void)
@@ -425,11 +484,19 @@ static void vr_stick(float x, float y, int *out_x, int *out_y)
     *out_y = (int) ay;
 }
 
-/* The menu button: Start when tapped, recentre when held. */
-static void vr_menu(int64_t now)
+/* The menu button: Start when tapped, recentre when held. Neither while the
+ * VR menu keeps the controllers from the game (its left menu button closes
+ * it): a press then is never a tap. */
+static void vr_menu_button(int64_t now)
 {
     const int down = (l_in.hands.buttons & VR_HAND_MENU) != 0;
 
+    if (vr_menu_withholds()) {
+        l_in.menu_down = down;
+        l_in.menu_hold_done = 1;
+        l_in.start_until_ns = 0;
+        return;
+    }
     if (down && !l_in.menu_down) {
         l_in.menu_down_ns = now;
         l_in.menu_hold_done = 0;
@@ -492,15 +559,21 @@ static void vr_input_update(void)
 
     if (vr_agent_hands(&l_in.hands)) {
         readable = 1;   /* an agent's (vr_agent.c) */
+        if (!g_vr.sim && l_in.active && g_vr.session_running && g_vr.session_state == XR_SESSION_STATE_FOCUSED)
+            vr_locate_aims(&l_in.hands);
     } else if (g_vr.sim) {
         vr_sim_hands(&l_in.hands);
         readable = 1;
     } else {
         readable = vr_read_actions(&l_in.hands);
     }
+    /* an agent's aim */
+    if (vr_agent_aim(&l_in.hands))
+        readable = 1;
+    l_in.readable = readable;
 
     if (readable) {
-        vr_menu(now);
+        vr_menu_button(now);
     } else {
         /* nothing pressed, and a menu press cut short is no tap */
         l_in.menu_down = 0;
@@ -520,13 +593,13 @@ void vr_input_session_begin(void)
 {
     XrSessionActionSetsAttachInfo attach;
 
+    int hand;
+
     vr_input_clear();
     l_in.active = 0;
-    if (g_vr.cfg.controller_port == 0) {
-        DebugMessage(M64MSG_INFO, "VR: the VR controllers are not used ([VR] ControllerPort is 0)");
-        return;
-    }
+    l_in.aim_space[0] = l_in.aim_space[1] = XR_NULL_HANDLE;
 
+    /* the VR menu reads them, whichever N64 controller they play */
     if (!g_vr.sim) {
         if (!vr_create_actions()) {
             DebugMessage(M64MSG_WARNING, "VR: the VR controllers cannot be read");
@@ -538,19 +611,42 @@ void vr_input_session_begin(void)
         attach.actionSets = &l_in.set;
         if (!vr_xr_check(g_xr.AttachSessionActionSets(g_vr.session, &attach), "xrAttachSessionActionSets"))
             return;
+        for (hand = 0; hand < 2; ++hand) {
+            XrActionSpaceCreateInfo space_info;
+            memset(&space_info, 0, sizeof(space_info));
+            space_info.type = XR_TYPE_ACTION_SPACE_CREATE_INFO;
+            space_info.action = l_in.action[VR_ACT_AIM];
+            space_info.subactionPath = l_in.hand_path[hand];
+            space_info.poseInActionSpace.orientation.w = 1.0f;
+            if (!vr_xr_check(g_xr.CreateActionSpace(g_vr.session, &space_info, &l_in.aim_space[hand]),
+                             "xrCreateActionSpace"))
+                l_in.aim_space[hand] = XR_NULL_HANDLE;
+        }
     }
     l_in.active = 1;
 
+    if (g_vr.cfg.controller_port == 0) {
+        DebugMessage(M64MSG_INFO, "VR: the VR controllers play no N64 controller ([VR] ControllerPort is 0); "
+                     "the left thumbstick's click opens the VR menu");
+        return;
+    }
     DebugMessage(M64MSG_INFO, "VR: the VR controllers are N64 controller %d: left stick = stick, right stick = C buttons "
                  "(D-pad while the right grip is held), A, B, left trigger = Z, left grip = L, right trigger = R, "
-                 "menu = Start (held: recenter); rumble %s",
+                 "menu = Start (held: recenter), left thumbstick click = VR menu; rumble %s",
                  g_vr.cfg.controller_port, g_vr.cfg.controller_rumble > 0.0f ? "on" : "off");
 }
 
 void vr_input_session_end(void)
 {
+    int hand;
+
     if (l_in.rumbling)
         vr_haptic_stop();
+    for (hand = 0; hand < 2; ++hand) {
+        if (l_in.aim_space[hand] != XR_NULL_HANDLE && g_xr.DestroySpace != NULL)
+            g_xr.DestroySpace(l_in.aim_space[hand]);
+        l_in.aim_space[hand] = XR_NULL_HANDLE;
+    }
     vr_input_clear();
     l_in.active = 0;
 }
@@ -596,6 +692,30 @@ void vr_input_idle(void)
     vr_input_update();  /* the menu button still recentres */
 }
 
+int vr_input_menu_hands(struct vr_hands *hands)
+{
+    if (!l_in.active) {
+        memset(hands, 0, sizeof(*hands));
+        return 0;
+    }
+    vr_input_update();
+    *hands = l_in.hands;
+    return l_in.readable;
+}
+
+void vr_input_menu_opened(void)
+{
+    if (l_in.rumbling) {
+        vr_haptic_stop();
+        l_in.rumbling = 0;
+    }
+}
+
+void vr_input_pulse(int hand, float amplitude, int64_t duration_ns)
+{
+    vr_haptic_hand(hand, amplitude, duration_ns);
+}
+
 /* ---------------------------------------------------------------- hooks */
 
 static int vr_input_drives(int control_id)
@@ -610,6 +730,9 @@ int vr_controller_merge(int control_id, uint32_t *input)
     if (!vr_input_drives(control_id))
         return 0;
     vr_input_update();
+    /* the VR menu has them */
+    if (vr_menu_withholds())
+        return 1;
 
     keys.Value = *input;
     vr.Value = l_in.n64;
@@ -625,6 +748,8 @@ int vr_controller_merge(int control_id, uint32_t *input)
 void vr_controller_rumble(int control_id, int on)
 {
     if (!vr_input_drives(control_id) || g_vr.cfg.controller_rumble <= 0.0f)
+        return;
+    if (on && vr_menu_withholds())
         return;
     if (on) {
         vr_haptic(g_vr.cfg.controller_rumble, VR_RUMBLE_NS);
