@@ -162,9 +162,11 @@ struct vr_state {
     XrFrameState frame_state;
     int64_t last_wait_host_ns;  /* when xrWaitFrame last returned */
     int64_t cadence_ns;         /* how often xrWaitFrame returns (vr_note_wait) */
+    int64_t wait_margin_ns;     /* how long before that xrWaitFrame is called (vr_note_wait) */
     m64p_vr_frame frame;        /* views from the last xrLocateViews */
     m64p_vr_submit last_submit; /* layers re-submitted on frames the plugin did not present */
     int have_last_submit;
+    int picture_new;            /* pictures submitted since the last frame ended */
     uint64_t frames_ended;
     uint64_t frames_repeated;
 
