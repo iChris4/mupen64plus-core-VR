@@ -27,9 +27,11 @@ Plan: `C:\Users\Christophe\.claude\plans\this-repertory-is-for-cached-gosling.md
 - **Lasers:** each controller points with a beam. The **trigger** selects (with a short pulse),
   and so does **A** on the right controller. The **thumbstick** scrolls, up to 8 steps a second.
   The cursor follows the hand that selected last.
-- **While it is open**, the VR controllers give the game nothing and their rumble is off, until
-  every button pressed meanwhile is released. A gamepad still plays the game. The game keeps
-  running.
+- **While it is open**, the VR controllers give the game nothing and their rumble is off. A
+  gamepad still plays the game. The game keeps running. When it closes, the controllers play
+  again at once, except the inputs held at that moment (the click or button that closed it, a
+  finger resting on a trigger or grip): each one reaches the game again once it is released, so
+  closing the menu never presses anything in the game.
 - **The toast:** while the menu is closed, short notices show below the view for a few seconds.
   They come from GLideN64 (the numpad's background and world scale keys) and from RMG (the issue
   report's "Recording an issue", "Issue report saved"). While the menu is open, its footer shows

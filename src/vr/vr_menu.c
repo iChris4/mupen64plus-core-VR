@@ -39,8 +39,9 @@
  * screen's quads when it does not show, as SteamVR shows each place among the
  * quads from the swapchain that used it first (see vr_end_frame).
  *
- * While the menu is open, and until every button pressed meanwhile is
- * released, the game gets nothing from the VR controllers (vr_input.c).
+ * While the menu is open, the game gets nothing from the VR controllers; once
+ * it closes, only the inputs held then stay from the game, each until it is
+ * released (vr_menu_keep_from_game, vr_input.c).
  *
  * The frontend calls in from its own threads: the callback, the requests and
  * the state the agent reads are under a lock; everything else runs on the
@@ -126,7 +127,9 @@ static struct {
     int select_held[2];
     int select_armed[2];        /* released since the menu opened: presses count */
     int press_picked[2];        /* the held press picked: neither it nor its release is a click */
-    int release_pending;
+    /* inputs held when the menu closed, kept from the game until released */
+    unsigned int kept_buttons;  /* VR_HAND_* */
+    int kept_trigger[2], kept_grip[2];
     uint32_t presses[2], releases[2];
     float wheel[2];
     int hit[2];
@@ -346,16 +349,16 @@ static int select_pressed(int hand)
     return l_menu.hands.trigger[hand] > threshold || (hand == 1 && (l_menu.hands.buttons & VR_HAND_A) != 0);
 }
 
-static int any_held(void)
+/* The inputs held now are kept from the game until released (none: open). */
+static void keep_held(int keep)
 {
     int hand;
-    if (l_menu.hands.buttons != 0)
-        return 1;
+
+    l_menu.kept_buttons = keep ? l_menu.hands.buttons : 0;
     for (hand = 0; hand < 2; ++hand) {
-        if (l_menu.hands.trigger[hand] > VR_MENU_HELD || l_menu.hands.grip[hand] > VR_MENU_HELD)
-            return 1;
+        l_menu.kept_trigger[hand] = keep && l_menu.hands.trigger[hand] > VR_MENU_HELD;
+        l_menu.kept_grip[hand] = keep && l_menu.hands.grip[hand] > VR_MENU_HELD;
     }
-    return 0;
 }
 
 static void set_open(int open)
@@ -388,8 +391,9 @@ static void set_open(int open)
         l_menu.pick_end_valid = 0;
         DebugMessage(M64MSG_INFO, "VR: menu closed");
     }
-    /* whatever opened or closed it is still held: kept from the game until released */
-    l_menu.release_pending = 1;
+    /* what closed it is still held: kept from the game until released, but
+     * only that, so that a button grabbed right away plays */
+    keep_held(!open);
 }
 
 static void pick(int hand)
@@ -481,14 +485,37 @@ static void update_input(float seconds)
             if (magnitude > 0.0f)
                 l_menu.wheel[hand] += (y > 0.0f ? magnitude : -magnitude) * VR_MENU_SCROLL_RATE * seconds;
         }
-    } else if (l_menu.release_pending) {
-        l_menu.release_pending = any_held();
     }
 }
 
 int vr_menu_withholds(void)
 {
-    return l_menu.active && (l_menu.open || l_menu.release_pending);
+    return l_menu.active && l_menu.open;
+}
+
+void vr_menu_keep_from_game(struct vr_hands *hands)
+{
+    int hand;
+
+    if (!l_menu.active)
+        return;
+    /* nothing while it is open (a mapping made then may still be read just
+     * after it closes) */
+    if (l_menu.open) {
+        memset(hands, 0, sizeof(*hands));
+        return;
+    }
+    /* let go of: the game has it again */
+    l_menu.kept_buttons &= hands->buttons;
+    hands->buttons &= ~l_menu.kept_buttons;
+    for (hand = 0; hand < 2; ++hand) {
+        l_menu.kept_trigger[hand] = l_menu.kept_trigger[hand] && hands->trigger[hand] > VR_MENU_HELD;
+        l_menu.kept_grip[hand] = l_menu.kept_grip[hand] && hands->grip[hand] > VR_MENU_HELD;
+        if (l_menu.kept_trigger[hand])
+            hands->trigger[hand] = 0.0f;
+        if (l_menu.kept_grip[hand])
+            hands->grip[hand] = 0.0f;
+    }
 }
 
 /* ---------------------------------------------------------------- image */
