@@ -16,16 +16,18 @@ Plan: `C:\Users\Christophe\.claude\plans\this-repertory-is-for-cached-gosling.md
 - E1: the window, and GLideN64's `VRAgentApi.h` version 4 (elements, picker, point pick,
   thumbnails, game settings).
 - E2: the menu in the headset, with the Elements and VR tabs.
-- **E3 (this version):** DolphinXR's Main, Controllers and Savestates tabs, and a mapping of the
-  VR controllers chosen in the [VR] settings.
+- E3: DolphinXR's Main, Controllers and Savestates tabs, and a mapping of the VR controllers
+  chosen in the [VR] settings.
+- **Graphics (this version):** DolphinXR's Graphics tab, with GLideN64's settings that apply while
+  a game runs, and `VRAgentApi.h` version 5.
 
 ## Using the menu
 
 - **Left thumbstick click** opens and closes it (the right one when Left-handed is on). The
   **left menu button** also closes it, and so does Close at its top right. The numpad **`*`**
   opens it on the Elements tab.
-- **Tabs:** Main, VR, Elements, Controllers, Savestates. It opens on the last one shown (Main at
-  first).
+- **Tabs:** Main, VR, Graphics, Elements, Controllers, Savestates. It opens on the last one shown
+  (Main at first).
 - It opens 1.25 m in front of the head (the head's yaw only), 0.12 m below the eyes, 1.2 m wide
   and 0.9 m high. Recenter (at its top, or a recenter of the headset) places it in front of the
   head again.
@@ -88,6 +90,49 @@ Plan: `C:\Users\Christophe\.claude\plans\this-repertory-is-for-cached-gosling.md
 - With a test rules folder (`M64P_VR_RULES_DIR`), GLideN64 keeps the background and world scale
   in the test file's `[Game]` section. It reads the mode and camera from there only when the game
   starts, so the menu greys them out.
+
+### The Graphics tab
+
+GLideN64's settings that apply while a game runs and show in the headset, with the choices of
+GLideN64's settings window (its full texts are in the tooltips).
+
+- **Save settings for: All games / This game,** as in GLideN64's settings window. All games
+  writes `GLideN64.ini` (the current profile). This game writes the game's section of the user's
+  `GLideN64.custom.ini` (`[SUPER%20MARIO%2064]`). It starts on This game when "Use per-game
+  settings" is on and the game has a section of its own (the user's, or GLideN64's shared one in
+  `Data`), else on All games.
+- **The rows:**
+  - Enhancements: internal resolution (the N64's own, 2x to 16x; "Same as output (4x in VR)" while
+    it is the saved value), anti-aliasing (none, FXAA, MSAA up to the GPU's maximum), anisotropic
+    filtering, bilinear filtering, colored halos.
+  - Texture enhancement: filter, enhancement (xBRZ...), color banding, backgrounds, texture pack and
+    its full transparencies.
+  - Emulation: N64-style mip-mapping, per-pixel lighting, pixel coverage, inaccurate texture
+    coordinates, async shaders.
+  - Dithering, gamma (custom correction and its level), 2D elements (native-res 2D, black lines,
+    native-res bounds, background mode).
+  - Frame buffer: the color, depth and auxiliary copies to N64 memory, the buffer swap, emulator
+    help, rendering the N64 frame buffer, depth to the main buffer, N64-style depth compare (which
+    turns MSAA into FXAA, as GLideN64's window does), forcing the depth clear.
+  - Left out: what VR sets itself (window sizes, vsync, threaded video, overscan, frame buffer
+    emulation), aspect ratio, the OSD, hotkeys, texture paths and caches, debug, profiles.
+- **What the rows show:** the chosen target's values, as GLideN64's window shows the file it saves
+  to: under All games the all-games values, under This game the game's (its own, else all games').
+  A row the game's section sets has a blue label. Under All games it can still be changed: the
+  change is saved for the other games, the game keeps its own value (its tooltip gives it), and
+  the result says so ("Anisotropic filter: 2x, saved for all games; this game keeps its own 4x"),
+  with no restart. Under This game, choosing the all-games value takes the key out of the section.
+- **Saving:** only the changed key is written, so VR's forced values never reach the files. The
+  first change for a game with no section of the user's copies GLideN64's shared section for it
+  first, so its fixes keep applying. With "Use per-game settings" off, a change for This game turns
+  it on, and the game's own values apply with it.
+- **Applying:** GLideN64 applies the changes at the first VI 0.3 s after the last one, as after its
+  settings window: it rebuilds its frame buffers, textures and shaders (30 to 90 ms). The first
+  time a setting that changes GLideN64's shaders takes a new value (bilinear mode, halos, depth
+  compare...), GLideN64 compiles its known shaders again, about 1 to 2 s. While paused, changes
+  wait for the game to resume, and the tab says so. The footer and the toast give the result:
+  "Anisotropic filter: 4x, saved for this game; applied in 35 ms".
+- The gamma level's [-] / [+] and slider send their value once it stops moving for 0.4 s.
 
 ### The Controllers tab
 
@@ -210,6 +255,14 @@ the elements and picker state about 10 times a second while either is open.
   buttons). `VR_MenuSetCapture` turns off the menu's selects, scrolling and toggle while the
   Controllers tab waits for an input. RMG reads the inputs itself, cancels on the toggle, and
   writes the key.
+- **GLideN64's settings** (`VRAgentApi.h` version 5, `src/VR/VRGraphics.*`):
+  `VRAgent_GetGraphics` gives the tab's 36 keys (the value in use, the all-games value, the
+  game's), where the game's section comes from, and the GPU's MSAA and anisotropy limits.
+  `VRAgent_SetGraphics` writes one key for a target (all games, this game, or not saved) with
+  QSettings (`GLideNUI/Settings.cpp`, `vr_settings_file`), and queues it. At the VI (`VI.cpp`), the
+  queued keys go into `config`, `config.validate()` and VR's overrides run again, and
+  `dwnd().restart()` is applied there and then (`resizeWindow`), as after GLideN64's settings
+  window. GLideN64's hotkey path (`stop()` / `start()`) is not used: it would end the VR session.
 - **RMG** (`Source/RMG/VR/VRMenu.*`, `VRMenuWidgets.*`) draws the panel with its own ImGui context
   and `ImGui_ImplOpenGL3`. Its callback runs on the emulation thread with GLideN64's context
   current, before each headset frame ends, while the panel or the toast shows. It draws into the
@@ -249,13 +302,17 @@ panel's image). The simulated headset's pad has the inputs `x`, `y` and `rs` too
   back), and `image` (the panel's last image, over grey). When neither the menu nor the toast
   shows, the image is the last one drawn. While the Controllers tab binds an input, `state` says
   which, and in what phase.
+- `list_graphics_settings` lists the Graphics tab's keys (in use, all games, this game).
+  `set_graphics_setting` changes one for the running game without saving it, and waits until
+  GLideN64 has applied it; only the menu saves.
 - `set_vr_controls` takes the buttons `a`, `b`, `x`, `y`, `menu`, `left_stick` and
   `right_stick`; they go through the mapping. The `Map*` keys and `LeftHanded` are VR settings
   (`list_vr_settings`, `set_vr_setting`).
 - `python tools/vr/agent_check.py --menu` opens the menu and reads its image, opens each tab
   (checked in the image), lists the mapping keys, starts binding N64 A and cancels it with the
-  toggle, clicks the Elements tab, scrolls, toggles the menu, picks on the game above the panel,
-  then closes the menu and gives the aim back. It changes no rule or setting.
+  toggle, changes the anisotropic filtering and back (not saved), clicks the Elements tab,
+  scrolls, toggles the menu, picks on the game above the panel, then closes the menu and gives the
+  aim back. It changes no rule or saved setting.
 
 ## Checked (simulated headset, Super Mario 64)
 
@@ -291,6 +348,20 @@ panel's image). The simulated headset's pad has the inputs `x`, `y` and `rs` too
   (the overwritten state), Undo Load (the state before the load) and Undo Save (the first save
   back). While paused, the game's timer read back matches exactly.
 - The release test (inputs held as the menu closes) still passes its 11 checks.
+- Graphics, through the agent: internal resolution 4x, 2x, 6x and 1x (blocky at 1x, sharp at 6x in
+  the eye pictures), MSAA 4x, FXAA, xBRZ, each applied in 30 to 90 ms with the game running and the
+  files unchanged. Twenty changes in a row: no GL error, the working set steady (451 to 454 MB),
+  and still 30 fps at 60 VI/s.
+- Graphics, through the menu (the files compared before and after each change): anisotropy 4x for
+  this game added only that key to the game's section, and Off (the all-games value) took it out;
+  bilinear 3 point for all games changed only that key in `GLideN64.ini`; under All games the
+  game's row (4x) showed the all-games Off, and 2x there changed only `GLideN64.ini`, with no
+  restart and 4x still in use; MSAA 4x then N64 depth compare Fast wrote
+  `N64DepthCompare=1` and `fxaa=1` and took `multisampling` out, and the AA list lost its MSAA
+  items; five gamma [+] presses wrote 2.5 once; a change while paused waited, then applied on
+  resume. Mario Kart 64 with "Use per-game settings" off and only GLideN64's shared section: This
+  game turned the option on, made the user's section from the shared one plus the key, and
+  applied the game's values with it in one restart. Afterwards, every file equal to before.
 
 ## Later, on request
 

@@ -31,13 +31,14 @@ picture must equal the report's; then record_report with press_input, create_rep
 (its frames drawn, a pin on frame 5), play_report to the end (every command at its VI) and to
 frame 5. The reports are deleted at the end (they load their savestates: the game is back a few
 seconds). With --menu (implies --game; a VR session with RMG-VR's menu): vr_menu opens the menu
-(the VR controllers kept from the game) and reads its image, opens each tab (Main, VR, Elements,
-Controllers, Savestates: the image shows it chosen), lists the mapping settings (Map*,
+(the VR controllers kept from the game) and reads its image, opens each tab (Main, VR, Graphics,
+Elements, Controllers, Savestates: the image shows it chosen), lists the mapping settings (Map*,
 LeftHanded), starts binding N64 A in the Controllers tab and cancels it with the menu's toggle
-(MapA unchanged, the menu open), points an agent hand at the canvas and clicks the Elements tab,
-scrolls the list, toggles the menu with its stick click, and picks on the game above the panel;
-then it closes the menu (open again if it was) and gives the aim back. It changes no rule or
-setting. --out DIR writes the screenshots there.
+(MapA unchanged, the menu open), lists GLideN64's graphics settings and changes the anisotropic
+filtering and back (set_graphics_setting: applied, not saved), points an agent hand at the canvas
+and clicks the Elements tab, scrolls the list, toggles the menu with its stick click, and picks on
+the game above the panel; then it closes the menu (open again if it was) and gives the aim back. It
+changes no rule or saved setting. --out DIR writes the screenshots there.
 """
 
 import argparse
@@ -544,8 +545,8 @@ def menu_checks(client, checks, out_dir):
         expect(width == 768 and height == 540, f"image {width}x{height}")
         return f"{width}x{height}"
 
-    tabs = ("Main", "VR", "Elements", "Controllers", "Savestates")
-    tab_x = (15, 65, 105, 179, 261)  # in a 768-wide image, at y 51: the tab bar's buttons, left of their names
+    tabs = ("Main", "VR", "Graphics", "Elements", "Controllers", "Savestates")
+    tab_x = (15, 65, 105, 179, 253, 336)  # in a 768-wide image, at y 51: the tab bar's buttons, left of their names
 
     def chosen_tab(result):
         width, height, channels, rows = decode_png(png_images(result)[0])
@@ -601,13 +602,30 @@ def menu_checks(client, checks, out_dir):
         expect(after == before, f"MapA {before} -> {after}")
         return f"MapA {after}, kept"
 
+    def graphics():
+        def anisotropy():
+            error, text, _ = client.call("list_graphics_settings")
+            match = re.search(r"^texture/anisotropy = (\d+) ", text, re.M)
+            expect(not error and match, short(text))
+            return int(match.group(1))
+
+        before = anisotropy()
+        other = 4 if before != 4 else 2
+        for value in (other, before):
+            error, text, _ = client.call("set_graphics_setting", {"key": "texture/anisotropy", "value": value})
+            expect(not error and "not saved" in text and ("restarted" in text or "Paused" in text), short(text))
+            expect(anisotropy() == value, f"anisotropy {value} not read back")
+        error, text, _ = client.call("set_graphics_setting", {"key": "texture/noSuchKey", "value": 1})
+        expect(error, short(text))
+        return f"anisotropy {before} -> {other} -> {before}, not saved"
+
     def click():
         text, _ = menu({"action": "point", "x": 720, "y": 540})
         expect("on the panel at (720, 540)" in text, short(text))
         presses, releases, _ = menu_hand(text)
         # the Elements tab
-        text, _ = menu({"action": "click", "x": 270, "y": 116})
-        expect("on the panel at (270, 116)" in text, short(text))
+        text, _ = menu({"action": "click", "x": 416, "y": 116})
+        expect("on the panel at (416, 116)" in text, short(text))
         after = menu_hand(text)
         expect(after[0] == presses + 1 and after[1] == releases + 1, f"presses {presses}/{releases} -> {after}")
         return f"{after[0]} press(es)"
@@ -656,6 +674,7 @@ def menu_checks(client, checks, out_dir):
                            ("the tabs", tab_bar),
                            ("the mapping settings", mapping_settings),
                            ("a binding started, cancelled", capture),
+                           ("GLideN64's graphics settings", graphics),
                            ("point and click", click),
                            ("scroll", scroll),
                            ("the stick click toggles", toggle),
