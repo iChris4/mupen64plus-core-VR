@@ -321,6 +321,9 @@ int vr_agent_hands(struct vr_hands *hands)
         if (l_shared.hands.buttons & M64P_AGENT_HAND_B) hands->buttons |= VR_HAND_B;
         if (l_shared.hands.buttons & M64P_AGENT_HAND_MENU) hands->buttons |= VR_HAND_MENU;
         if (l_shared.hands.buttons & M64P_AGENT_HAND_LEFT_STICK) hands->buttons |= VR_HAND_LEFT_STICK;
+        if (l_shared.hands.buttons & M64P_AGENT_HAND_X) hands->buttons |= VR_HAND_X;
+        if (l_shared.hands.buttons & M64P_AGENT_HAND_Y) hands->buttons |= VR_HAND_Y;
+        if (l_shared.hands.buttons & M64P_AGENT_HAND_RIGHT_STICK) hands->buttons |= VR_HAND_RIGHT_STICK;
         hands->aim_valid[0] = hands->aim_valid[1] = 0;  /* the tracked ones, or the agent's aim */
     }
     unlock();
@@ -414,7 +417,8 @@ EXPORT m64p_error CALL Agent_SetVRHands(const m64p_agent_hands *hands)
             l_shared.hands.grip[hand] = clampf(hands->grip[hand], 0.0f, 1.0f);
         }
         l_shared.hands.buttons = hands->buttons & (M64P_AGENT_HAND_A | M64P_AGENT_HAND_B | M64P_AGENT_HAND_MENU
-                                                   | M64P_AGENT_HAND_LEFT_STICK);
+                                                   | M64P_AGENT_HAND_LEFT_STICK | M64P_AGENT_HAND_X
+                                                   | M64P_AGENT_HAND_Y | M64P_AGENT_HAND_RIGHT_STICK);
     }
     unlock();
     return M64ERR_SUCCESS;

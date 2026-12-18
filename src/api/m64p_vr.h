@@ -49,8 +49,9 @@
 extern "C" {
 #endif
 
-/* 1.1: the frontend's menu in the headset (VR_Menu*) */
-#define M64P_VR_API_VERSION 0x010100
+/* 1.1: the frontend's menu in the headset (VR_Menu*)
+ * 1.2: the controllers' inputs in the menu's frames, VR_MenuSetCapture */
+#define M64P_VR_API_VERSION 0x010200
 
 typedef enum {
     M64VR_GFX_OPENGL = 1,
@@ -169,9 +170,10 @@ EXPORT m64p_error    CALL VR_Recenter(void);
  * ImGui, say), which the core shows in front of the user, operated with the
  * VR controllers' laser pointers, and a toast for short notices. The core
  * places and composites them, reads the controllers (the left thumbstick
- * click opens and closes the menu, the left menu button closes it) and keeps
- * the VR controllers from the game while the menu is open, and until every
- * button pressed meanwhile is released.
+ * click opens and closes the menu, the right one for a left-handed player,
+ * and the left menu button closes it) and keeps the VR controllers from the
+ * game while the menu is open, and the inputs held when it closes until they
+ * are released.
  *
  * The frontend registers a callback. The core calls it once per headset
  * frame of a running session, while emulation runs and while it is paused,
@@ -213,6 +215,25 @@ typedef struct {
                                  * positive, accumulated since the session began */
 } m64p_vr_menu_hand;
 
+/* The controllers' buttons (m64p_vr_menu_inputs.buttons) */
+#define M64VR_MENU_INPUT_A              0x01u   /* right hand, lower */
+#define M64VR_MENU_INPUT_B              0x02u   /* right hand, upper */
+#define M64VR_MENU_INPUT_MENU           0x04u   /* left hand */
+#define M64VR_MENU_INPUT_LEFT_STICK     0x08u   /* the left thumbstick's click */
+#define M64VR_MENU_INPUT_X              0x10u   /* left hand, lower */
+#define M64VR_MENU_INPUT_Y              0x20u   /* left hand, upper */
+#define M64VR_MENU_INPUT_RIGHT_STICK    0x40u   /* the right thumbstick's click */
+
+/* The controllers' inputs as they are (the hands not swapped for a
+ * left-handed player), for a frontend binding them (see VR_MenuSetCapture) */
+typedef struct {
+    float stick[2][2];          /* [left, right][x, y], -1 to 1, right and up positive */
+    float trigger[2];           /* [left, right], 0 to 1 */
+    float grip[2];
+    uint32_t buttons;           /* M64VR_MENU_INPUT_* */
+    uint32_t readable;          /* the controllers could be read (the session has the focus) */
+} m64p_vr_menu_inputs;
+
 typedef struct {
     uint32_t size;              /* sizeof(m64p_vr_menu_frame) */
     m64p_vr_menu_event event;
@@ -233,6 +254,9 @@ typedef struct {
     uint32_t pick_in_picture;   /* it fell in the picture of an immersive (projection) layer */
     int64_t time_ns;            /* host time of the call */
     m64p_vr_menu_hand hand[2];  /* left, right */
+    /* 1.2 (size covers them) */
+    m64p_vr_menu_inputs inputs;
+    uint32_t capture;           /* VR_MenuSetCapture holds the controllers for the frontend */
 } m64p_vr_menu_frame;
 
 typedef void (*m64p_vr_menu_callback)(void *context, const m64p_vr_menu_frame *frame);
@@ -242,6 +266,7 @@ typedef m64p_error (*ptr_VR_MenuSetOpen)(int);
 typedef m64p_error (*ptr_VR_MenuSetPick)(int);
 typedef m64p_error (*ptr_VR_MenuShowToast)(unsigned int);
 typedef m64p_error (*ptr_VR_MenuPulse)(int, float, unsigned int);
+typedef m64p_error (*ptr_VR_MenuSetCapture)(int);
 
 #if defined(M64P_CORE_PROTOTYPES)
 /* The frontend's callback, or none (NULL). Any thread but the callback's. */
@@ -257,6 +282,13 @@ EXPORT m64p_error    CALL VR_MenuSetPick(int armed);
 EXPORT m64p_error    CALL VR_MenuShowToast(unsigned int ms);
 /* A short vibration of a controller, 0 left or 1 right (amplitude 0 to 1). Any thread. */
 EXPORT m64p_error    CALL VR_MenuPulse(int hand, float amplitude, unsigned int ms);
+/* 1.2: while on (1) and the menu is open, the controllers are the
+ * frontend's alone (to bind one of their inputs, read from the frames'
+ * inputs): no select presses, releases or scrolling are counted, and
+ * neither the thumbstick click nor the menu button closes the menu. A press
+ * held when it starts is released; one held when it ends does not count.
+ * Off (0), or when the menu closes. Any thread. */
+EXPORT m64p_error    CALL VR_MenuSetCapture(int on);
 #endif
 
 #ifdef __cplusplus

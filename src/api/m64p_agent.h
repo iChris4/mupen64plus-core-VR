@@ -434,6 +434,9 @@ EXPORT m64p_error CALL Agent_SetVRHead(const m64p_agent_head *head);
 #define M64P_AGENT_HAND_B    0x2u
 #define M64P_AGENT_HAND_MENU 0x4u
 #define M64P_AGENT_HAND_LEFT_STICK 0x8u   /* the left thumbstick's click: opens and closes the VR menu */
+#define M64P_AGENT_HAND_X    0x10u      /* the left hand's buttons */
+#define M64P_AGENT_HAND_Y    0x20u
+#define M64P_AGENT_HAND_RIGHT_STICK 0x40u /* the right thumbstick's click */
 
 /* The VR controllers' inputs, as the core reads them for the N64
  * controller they play as ([VR] ControllerPort). */
