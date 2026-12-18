@@ -26,8 +26,9 @@
  * closed.
  *
  * Once per headset frame (vr_service, after the frame was begun): the
- * controllers are read, the left thumbstick's click opens or closes the menu
- * and the left menu button closes it; each laser is met with the panel; the
+ * controllers are read, the left thumbstick's click (the right one for a
+ * left-handed player) opens or closes the menu and the left menu button
+ * closes it; each laser is met with the panel; the
  * select presses (trigger, or A on the right hand), releases and thumbstick
  * scrolling are counted for the frontend, which turns them into its own
  * mouse; the frontend's callback runs, drawing into our image (a texture)
@@ -41,7 +42,9 @@
  *
  * While the menu is open, the game gets nothing from the VR controllers; once
  * it closes, only the inputs held then stay from the game, each until it is
- * released (vr_menu_keep_from_game, vr_input.c).
+ * released (vr_menu_keep_from_game, vr_input.c). While the frontend captures
+ * them (VR_MenuSetCapture, to bind one), the menu takes nothing from them
+ * either: no clicks, no scrolling, and it stays open.
  *
  * The frontend calls in from its own threads: the callback, the requests and
  * the state the agent reads are under a lock; everything else runs on the
@@ -91,6 +94,7 @@ static struct {
     void *context;
     int request_open;           /* -1 none, 0 close, 1 open */
     int request_pick;           /* -1 none, 0 disarm, 1 arm */
+    int request_capture;        /* -1 none, 0 off, 1 on */
     int toast_request;          /* toast_ms is new */
     unsigned int toast_ms;
     int pulse[2];
@@ -112,6 +116,7 @@ static struct {
     int open;
     uint32_t open_serial;
     int pick_armed;
+    int capture;                /* the frontend has the controllers (VR_MenuSetCapture) */
     int64_t toast_until_ns;
     int64_t last_ns;
 
@@ -389,11 +394,31 @@ static void set_open(int open)
         l_menu.pick_armed = 0;
         l_menu.pick_hand = -1;
         l_menu.pick_end_valid = 0;
+        l_menu.capture = 0;
         DebugMessage(M64MSG_INFO, "VR: menu closed");
     }
     /* what closed it is still held: kept from the game until released, but
      * only that, so that a button grabbed right away plays */
     keep_held(!open);
+}
+
+/* The frontend takes the controllers (or gives them back): a select press
+ * held now is released for it, and one held then counts no more. */
+static void set_capture(int capture)
+{
+    int hand;
+
+    if (capture == l_menu.capture)
+        return;
+    l_menu.capture = capture;
+    for (hand = 0; hand < 2; ++hand) {
+        if (l_menu.select_held[hand] && !l_menu.press_picked[hand])
+            ++l_menu.releases[hand];
+        l_menu.select_held[hand] = 0;
+        l_menu.press_picked[hand] = 0;
+        l_menu.select_armed[hand] = 0;
+    }
+    DebugMessage(M64MSG_VERBOSE, "VR: menu capture %s", capture ? "on" : "off");
 }
 
 static void pick(int hand)
@@ -420,7 +445,7 @@ static void update_input(float seconds)
     if (!l_menu.readable)
         memset(&l_menu.hands, 0, sizeof(l_menu.hands));
 
-    toggle = (l_menu.hands.buttons & VR_HAND_LEFT_STICK) != 0;
+    toggle = (l_menu.hands.buttons & (g_vr.cfg.left_handed ? VR_HAND_RIGHT_STICK : VR_HAND_LEFT_STICK)) != 0;
     close = (l_menu.hands.buttons & VR_HAND_MENU) != 0;
     toggle_pressed = toggle && !l_menu.previous_toggle;
     close_pressed = close && !l_menu.previous_close;
@@ -433,7 +458,7 @@ static void update_input(float seconds)
         unlock();
         if (toggle_pressed)
             set_open(1);
-    } else if (toggle_pressed || close_pressed) {
+    } else if ((toggle_pressed || close_pressed) && !l_menu.capture) {
         set_open(0);
     }
 
@@ -461,6 +486,10 @@ static void update_input(float seconds)
     if (l_menu.open) {
         for (hand = 0; hand < 2; ++hand) {
             const int pressed = select_pressed(hand);
+            if (l_menu.capture) {
+                l_menu.select_armed[hand] = 0;  /* a press then is the frontend's */
+                continue;
+            }
             const float y = l_menu.hands.stick[hand][1];
             const float magnitude = (fabsf(y) - VR_MENU_SCROLL_DEADZONE) / (1.0f - VR_MENU_SCROLL_DEADZONE);
 
@@ -653,6 +682,7 @@ void vr_menu_session_begin(void)
     lock();
     l_shared.request_open = -1;
     l_shared.request_pick = -1;
+    l_shared.request_capture = -1;
     l_shared.toast_request = 0;
     l_shared.pulse[0] = l_shared.pulse[1] = 0;
     publish(l_shared.callback != NULL);
@@ -720,7 +750,7 @@ void vr_menu_frame(void)
     const int should_render = g_vr.sim || g_vr.frame_state.shouldRender;
     m64p_vr_menu_callback callback;
     void *context;
-    int request_open, request_pick, pulse[2], hand;
+    int request_open, request_pick, request_capture, pulse[2], hand;
     float pulse_amplitude[2];
     unsigned int pulse_ms[2], toast_ms = 0;
     int toast_request;
@@ -740,6 +770,7 @@ void vr_menu_frame(void)
     context = l_shared.context;
     request_open = l_shared.request_open;
     request_pick = l_shared.request_pick;
+    request_capture = l_shared.request_capture;
     toast_request = l_shared.toast_request;
     toast_ms = l_shared.toast_ms;
     for (hand = 0; hand < 2; ++hand) {
@@ -750,6 +781,7 @@ void vr_menu_frame(void)
     }
     l_shared.request_open = -1;
     l_shared.request_pick = -1;
+    l_shared.request_capture = -1;
     l_shared.toast_request = 0;
     unlock();
 
@@ -763,6 +795,8 @@ void vr_menu_frame(void)
         place_panel();  /* a recenter places it in front of the head again */
     if (request_pick >= 0)
         l_menu.pick_armed = l_menu.open && request_pick;
+    if (request_capture >= 0)
+        set_capture(l_menu.open && request_capture);
 
     update_input(seconds);
     for (hand = 0; hand < 2; ++hand) {
@@ -809,7 +843,17 @@ void vr_menu_frame(void)
             frame.hand[hand].presses = l_menu.presses[hand];
             frame.hand[hand].releases = l_menu.releases[hand];
             frame.hand[hand].wheel = l_menu.wheel[hand];
+            frame.inputs.stick[hand][0] = l_menu.hands.stick[hand][0];
+            frame.inputs.stick[hand][1] = l_menu.hands.stick[hand][1];
+            frame.inputs.trigger[hand] = l_menu.hands.trigger[hand];
+            frame.inputs.grip[hand] = l_menu.hands.grip[hand];
         }
+        /* the same bits */
+        frame.inputs.buttons = l_menu.hands.buttons & (M64VR_MENU_INPUT_A | M64VR_MENU_INPUT_B | M64VR_MENU_INPUT_MENU
+                                                       | M64VR_MENU_INPUT_LEFT_STICK | M64VR_MENU_INPUT_X
+                                                       | M64VR_MENU_INPUT_Y | M64VR_MENU_INPUT_RIGHT_STICK);
+        frame.inputs.readable = (uint32_t) l_menu.readable;
+        frame.capture = (uint32_t) l_menu.capture;
         callback(context, &frame);
 
         if (texture != 0) {
@@ -1040,6 +1084,15 @@ EXPORT m64p_error CALL VR_MenuPulse(int hand, float amplitude, unsigned int ms)
     l_shared.pulse[hand] = 1;
     l_shared.pulse_amplitude[hand] = amplitude;
     l_shared.pulse_ms[hand] = ms;
+    unlock();
+    return M64ERR_SUCCESS;
+}
+
+EXPORT m64p_error CALL VR_MenuSetCapture(int on)
+{
+    vr_menu_init();
+    lock();
+    l_shared.request_capture = on ? 1 : 0;
     unlock();
     return M64ERR_SUCCESS;
 }

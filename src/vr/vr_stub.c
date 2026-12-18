@@ -161,3 +161,9 @@ EXPORT m64p_error CALL VR_MenuPulse(int hand, float amplitude, unsigned int ms)
     (void) hand; (void) amplitude; (void) ms;
     return M64ERR_UNSUPPORTED;
 }
+
+EXPORT m64p_error CALL VR_MenuSetCapture(int on)
+{
+    (void) on;
+    return M64ERR_UNSUPPORTED;
+}

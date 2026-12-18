@@ -19,13 +19,17 @@
  *   51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.          *
  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
-/* The [VR] configuration section. The core reads the session and tracking keys;
- * the rendering keys (ScreenStereo, ScreenDepth, ScreenConvergence, FlatMode)
+/* The [VR] configuration section. The core reads the session, tracking and
+ * controller keys; the rendering keys (ScreenStereo, ScreenDepth, ScreenConvergence, FlatMode)
  * are read by the video plugin through the config API, and are defined here
  * so every frontend shows them. Per-game overrides (VR_* keys in the game's
  * section) are the video plugin's. */
 
 #define M64P_CORE_PROTOTYPES 1
+#include <ctype.h>
+#include <stdio.h>
+#include <string.h>
+
 #include "api/callbacks.h"
 #include "api/m64p_config.h"
 #include "api/m64p_types.h"
@@ -36,6 +40,55 @@
 #define VR_CONFIG_VERSION 1.00f
 
 static m64p_handle l_VRConfig = NULL;
+
+/* The VR inputs' names in the Map* keys (enum vr_source) */
+static const char *const l_source_names[VR_SRC_COUNT] = {
+    "",
+    "A", "B", "X", "Y", "Menu", "RightStickClick",
+    "LeftTrigger", "RightTrigger", "LeftGrip", "RightGrip",
+    "LeftStickUp", "LeftStickDown", "LeftStickLeft", "LeftStickRight",
+    "RightStickUp", "RightStickDown", "RightStickLeft", "RightStickRight",
+    "LeftStick", "RightStick",
+};
+
+/* The Map* keys (enum vr_n64_input), with their defaults: the mapping the VR
+ * controllers had before it could be changed */
+static const struct {
+    const char *key;
+    const char *def;
+} l_map_keys[VR_N64_COUNT] = {
+    { "MapA", "A" },
+    { "MapB", "B" },
+    { "MapZ", "LeftTrigger" },
+    { "MapL", "LeftGrip" },
+    { "MapR", "RightTrigger" },
+    { "MapStart", "Menu" },
+    { "MapCUp", "RightStickUp" },
+    { "MapCDown", "RightStickDown" },
+    { "MapCLeft", "RightStickLeft" },
+    { "MapCRight", "RightStickRight" },
+    { "MapDUp", "RightGrip+RightStickUp" },
+    { "MapDDown", "RightGrip+RightStickDown" },
+    { "MapDLeft", "RightGrip+RightStickLeft" },
+    { "MapDRight", "RightGrip+RightStickRight" },
+    { "MapStick", "LeftStick" },
+};
+
+#define VR_MAP_BUTTON_HELP "VR input that plays this N64 button: A, B, X, Y, Menu, RightStickClick, LeftTrigger, " \
+    "RightTrigger, LeftGrip, RightGrip, LeftStickUp (Down, Left, Right), RightStickUp (...), or two held " \
+    "together as Modifier+Input (RightGrip+RightStickUp); empty = none. Named for a right-handed player " \
+    "(see LeftHanded)"
+#define VR_MAP_START_HELP VR_MAP_BUTTON_HELP ". Start's input also recentres the view when held"
+#define VR_MAP_STICK_HELP "VR thumbstick that plays the N64 analog stick: LeftStick or RightStick; empty = none"
+
+/* the N64 inputs' names in the log (enum vr_n64_input) */
+static const char *const l_n64_names[VR_N64_COUNT] = {
+    "A", "B", "Z", "L", "R", "Start", "C up", "C down", "C left", "C right",
+    "D-pad up", "D-pad down", "D-pad left", "D-pad right", "stick",
+};
+
+/* the text last warned about, for each key (it is read every second) */
+static char l_warned[VR_N64_COUNT][64];
 
 static float clampf(float value, float lo, float hi)
 {
@@ -85,9 +138,115 @@ void vr_set_core_defaults(void)
     ConfigSetDefaultInt(l_VRConfig, "FlatMode", 0, "0 = immersive 3D when the frame allows it, 1 = always on the virtual screen, 2 = never fall back to the screen");
     ConfigSetDefaultInt(l_VRConfig, "ControllerPort", 1, "N64 controller the VR controllers play as, 1 to 4, on top of the input plugin's settings for it; 0 = not used");
     ConfigSetDefaultFloat(l_VRConfig, "ControllerRumble", 0.8f, "Vibration of the VR controllers when the game runs the rumble pak (chosen in the input plugin), 0 to 1; 0 = off");
+    ConfigSetDefaultBool(l_VRConfig, "LeftHanded", 0, "Swap the VR controllers' hands for the game (the Map* keys stay named for a right-handed player); the right thumbstick's click then opens the VR menu");
+    {
+        int i;
+        for (i = 0; i < VR_N64_COUNT; ++i)
+            ConfigSetDefaultString(l_VRConfig, l_map_keys[i].key, l_map_keys[i].def,
+                                   i == VR_N64_STICK ? VR_MAP_STICK_HELP
+                                   : (i == VR_N64_START ? VR_MAP_START_HELP : VR_MAP_BUTTON_HELP));
+    }
 
     if (bSaveConfig)
         ConfigSaveSection("VR");
+}
+
+/* A name of l_source_names (any case, spaces around it ignored): its
+ * VR_SRC_*, -1 when unknown. */
+static int parse_source(const char *text, size_t length)
+{
+    int i;
+    while (length > 0 && isspace((unsigned char) *text)) {
+        ++text;
+        --length;
+    }
+    while (length > 0 && isspace((unsigned char) text[length - 1]))
+        --length;
+    for (i = 0; i < VR_SRC_COUNT; ++i) {
+        const char *name = l_source_names[i];
+        if (strlen(name) == length) {
+            size_t j;
+            for (j = 0; j < length && tolower((unsigned char) text[j]) == tolower((unsigned char) name[j]); ++j)
+                ;
+            if (j == length)
+                return i;
+        }
+    }
+    return -1;
+}
+
+/* A Map* value: "Input", "Modifier+Input" or empty. 0 when it is not one for
+ * this N64 input. */
+static int parse_mapping(int input, const char *text, struct vr_mapping *mapping)
+{
+    const char *plus = strchr(text, '+');
+    const int is_stick = input == VR_N64_STICK;
+    int source, modifier = VR_SRC_NONE;
+
+    if (plus != NULL) {
+        modifier = parse_source(text, (size_t) (plus - text));
+        source = parse_source(plus + 1, strlen(plus + 1));
+        if (is_stick || modifier <= VR_SRC_NONE || modifier >= VR_SRC_LEFT_STICK || modifier == source)
+            return 0;
+    } else {
+        source = parse_source(text, strlen(text));
+    }
+    if (source < 0)
+        return 0;
+    if (source != VR_SRC_NONE && is_stick != (source >= VR_SRC_LEFT_STICK))
+        return 0;
+    if (source == VR_SRC_NONE && modifier != VR_SRC_NONE)
+        return 0;
+    mapping->source = source;
+    mapping->modifier = modifier;
+    return 1;
+}
+
+static void load_mapping(struct vr_config *cfg)
+{
+    int i;
+
+    for (i = 0; i < VR_N64_COUNT; ++i) {
+        const char *text = l_VRConfig != NULL ? ConfigGetParamString(l_VRConfig, l_map_keys[i].key) : NULL;
+        if (text == NULL)
+            text = l_map_keys[i].def;
+        if (parse_mapping(i, text, &cfg->map[i])) {
+            l_warned[i][0] = '\0';
+            continue;
+        }
+        if (strncmp(l_warned[i], text, sizeof(l_warned[i]) - 1) != 0) {
+            DebugMessage(M64MSG_WARNING, "VR: [VR] %s = \"%s\" is not a VR input for it: \"%s\" plays it",
+                         l_map_keys[i].key, text, l_map_keys[i].def);
+            strncpy(l_warned[i], text, sizeof(l_warned[i]) - 1);
+            l_warned[i][sizeof(l_warned[i]) - 1] = '\0';
+        }
+        parse_mapping(i, l_map_keys[i].def, &cfg->map[i]);
+    }
+}
+
+void vr_config_describe_mapping(const struct vr_config *cfg, char *text, size_t size)
+{
+    size_t used = 0;
+    int i;
+
+    if (size == 0)
+        return;
+    text[0] = '\0';
+    for (i = 0; i < VR_N64_COUNT && used < size; ++i) {
+        const struct vr_mapping *map = &cfg->map[i];
+        int written;
+        if (map->source == VR_SRC_NONE)
+            written = snprintf(text + used, size - used, "%s%s = none", i ? ", " : "", l_n64_names[i]);
+        else if (map->modifier != VR_SRC_NONE)
+            written = snprintf(text + used, size - used, "%s%s = %s+%s", i ? ", " : "", l_n64_names[i],
+                               l_source_names[map->modifier], l_source_names[map->source]);
+        else
+            written = snprintf(text + used, size - used, "%s%s = %s", i ? ", " : "", l_n64_names[i],
+                               l_source_names[map->source]);
+        if (written < 0)
+            break;
+        used += (size_t) written;
+    }
 }
 
 int vr_is_enabled(void)
@@ -112,6 +271,8 @@ void vr_config_load(struct vr_config *cfg)
         cfg->recenter_on_start = 1;
         cfg->controller_port = 1;
         cfg->controller_rumble = 0.8f;
+        cfg->left_handed = 0;
+        load_mapping(cfg);
         return;
     }
 
@@ -129,11 +290,14 @@ void vr_config_load(struct vr_config *cfg)
     if (cfg->controller_port < 0 || cfg->controller_port > 4)
         cfg->controller_port = 1;
     cfg->controller_rumble = clampf(ConfigGetParamFloat(l_VRConfig, "ControllerRumble"), 0.0f, 1.0f);
+    cfg->left_handed = ConfigGetParamBool(l_VRConfig, "LeftHanded") != 0;
+    load_mapping(cfg);
 }
 
 /* The keys that can change while a game runs (the frontend may edit them):
  * not Enabled, RenderScale (the swapchains), RecenterOnStart or ControllerPort
- * (the controllers plugged in). Returns whether one changed. */
+ * (the controllers plugged in). Returns whether one changed, but for the
+ * controller mapping (LeftHanded, Map*), logged here. */
 int vr_config_reload_live(struct vr_config *cfg)
 {
     struct vr_config fresh;
@@ -156,5 +320,13 @@ int vr_config_reload_live(struct vr_config *cfg)
     cfg->screen_distance = fresh.screen_distance;
     cfg->screen_height = fresh.screen_height;
     cfg->controller_rumble = fresh.controller_rumble;
+    if (fresh.left_handed != cfg->left_handed || memcmp(fresh.map, cfg->map, sizeof(cfg->map)) != 0) {
+        char mapping[512];
+        memcpy(cfg->map, fresh.map, sizeof(cfg->map));
+        cfg->left_handed = fresh.left_handed;
+        vr_config_describe_mapping(cfg, mapping, sizeof(mapping));
+        DebugMessage(M64MSG_INFO, "VR: controller mapping changed%s: %s", cfg->left_handed ? " (left-handed)" : "",
+                     mapping);
+    }
     return changed;
 }

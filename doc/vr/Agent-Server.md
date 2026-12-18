@@ -72,7 +72,7 @@ SSE), and the server keeps no sessions. Both protocol eras:
 | Screenshot | `screenshot` (anytime: PNG, `max_width` per picture, `advance`; `eyes`: in a VR session `auto` gives both eye pictures side by side, else RMG's window; `desktop`, `left`, `right`, `both`) |
 | Log | `read_log` (anytime: what RMG's log window gets, plus the server's own `[Agent]` lines; `regex`, `level`, `since_seq`, `max_lines`) |
 | VR settings (A2) | `list_vr_settings`, `get_vr_setting`, `set_vr_setting` (global `[VR]` keys, or `scope=game`: the ROM's `VR_*` keys; `value` null is the default, or for a game key, not set), `save_vr_settings`, `reset_vr_settings` |
-| VR session (A2) | `recenter_vr`, `set_vr_pose` / `clear_vr_pose` (the agent's head: yaw, pitch, roll in degrees, position in metres from home), `set_vr_controls` / `clear_vr_controls` (the VR controllers' sticks, triggers, grips and buttons) |
+| VR session (A2) | `recenter_vr`, `set_vr_pose` / `clear_vr_pose` (the agent's head: yaw, pitch, roll in degrees, position in metres from home), `set_vr_controls` / `clear_vr_controls` (the VR controllers' sticks, triggers, grips and buttons: A, B, X, Y, menu and the stick clicks, through the VR mapping) |
 | N64 controller (A2) | `press_input` (steps of buttons and stick timed in VIs, then a screenshot), `list_input_controls` |
 | Draws (A3) | `capture_frame` (1 to 60 game frames; steps them when paused), `frame_summary`, `list_elements` (the draws grouped by signature, `e<n>`), `list_draws` (`f<frame>#<index>`; filters, pages), `get_draw` |
 | Previews (A3) | `set_preview` (`skip` hides the selected draws, `isolate` all the others; by elements, draws, textures, combiners or kinds), `clear_preview` |

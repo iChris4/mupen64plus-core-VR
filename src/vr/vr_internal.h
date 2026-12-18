@@ -104,6 +104,29 @@ enum vr_tracking_mode {
     VR_TRACKING_NONE = 2    /* the picture follows the head */
 };
 
+/* The N64 controller's inputs, as [VR] Map* binds them (vr_config.c) */
+enum vr_n64_input {
+    VR_N64_A, VR_N64_B, VR_N64_Z, VR_N64_L, VR_N64_R, VR_N64_START,
+    VR_N64_C_UP, VR_N64_C_DOWN, VR_N64_C_LEFT, VR_N64_C_RIGHT,
+    VR_N64_D_UP, VR_N64_D_DOWN, VR_N64_D_LEFT, VR_N64_D_RIGHT,
+    VR_N64_STICK,
+    VR_N64_COUNT
+};
+
+/* The VR inputs a binding names, for a right-handed player (the left-handed
+ * swap mirrors the hands first). The analog stick takes a whole stick; the
+ * others, any of the rest. The left thumbstick's click opens the VR menu:
+ * never bound. */
+enum vr_source {
+    VR_SRC_NONE,
+    VR_SRC_A, VR_SRC_B, VR_SRC_X, VR_SRC_Y, VR_SRC_MENU, VR_SRC_RIGHT_STICK_CLICK,
+    VR_SRC_LEFT_TRIGGER, VR_SRC_RIGHT_TRIGGER, VR_SRC_LEFT_GRIP, VR_SRC_RIGHT_GRIP,
+    VR_SRC_LEFT_STICK_UP, VR_SRC_LEFT_STICK_DOWN, VR_SRC_LEFT_STICK_LEFT, VR_SRC_LEFT_STICK_RIGHT,
+    VR_SRC_RIGHT_STICK_UP, VR_SRC_RIGHT_STICK_DOWN, VR_SRC_RIGHT_STICK_LEFT, VR_SRC_RIGHT_STICK_RIGHT,
+    VR_SRC_LEFT_STICK, VR_SRC_RIGHT_STICK,
+    VR_SRC_COUNT
+};
+
 struct vr_config {
     int enabled;
     int tracking_mode;
@@ -116,14 +139,23 @@ struct vr_config {
     int recenter_on_start;
     int controller_port;        /* N64 controller the VR controllers drive, 1 to 4; 0 = none */
     float controller_rumble;    /* vibration strength of the rumble pak, 0 = off */
+    struct vr_mapping {
+        int source;             /* VR_SRC_*, VR_SRC_NONE: not played */
+        int modifier;           /* VR_SRC_*: held with it; VR_SRC_NONE: alone */
+    } map[VR_N64_COUNT];        /* ([VR] Map*) */
+    int left_handed;            /* the hands swap roles for the game (and the menu's toggle) */
 };
 
-/* The VR controllers' inputs; vr_input.c turns them into an N64 controller. */
+/* The VR controllers' inputs; vr_input.c turns them into an N64 controller.
+ * The same bits as M64VR_MENU_INPUT_* and M64P_AGENT_HAND_*. */
 enum {
     VR_HAND_A = 1 << 0,
     VR_HAND_B = 1 << 1,
     VR_HAND_MENU = 1 << 2,
-    VR_HAND_LEFT_STICK = 1 << 3     /* the left thumbstick's click: the VR menu */
+    VR_HAND_LEFT_STICK = 1 << 3,    /* the left thumbstick's click: the VR menu */
+    VR_HAND_X = 1 << 4,             /* the left hand's lower and upper buttons */
+    VR_HAND_Y = 1 << 5,
+    VR_HAND_RIGHT_STICK = 1 << 6    /* the right thumbstick's click */
 };
 
 struct vr_hands {
@@ -198,6 +230,8 @@ extern struct vr_xr_functions g_xr;
 /* vr_config.c */
 void vr_config_load(struct vr_config *cfg);
 int vr_config_reload_live(struct vr_config *cfg);
+/* "A = A, B = B, Z = LeftTrigger, ...": the N64 inputs' bindings, for the log */
+void vr_config_describe_mapping(const struct vr_config *cfg, char *text, size_t size);
 
 /* vr_session.c */
 /* An eye's swapchain may be named by a stand-in layer: an image of it was

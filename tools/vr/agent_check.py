@@ -31,10 +31,13 @@ picture must equal the report's; then record_report with press_input, create_rep
 (its frames drawn, a pin on frame 5), play_report to the end (every command at its VI) and to
 frame 5. The reports are deleted at the end (they load their savestates: the game is back a few
 seconds). With --menu (implies --game; a VR session with RMG-VR's menu): vr_menu opens the menu
-(the VR controllers kept from the game) and reads its image, points an agent hand at the canvas
-and clicks the Elements tab, scrolls the list, toggles the menu with the left stick click, and
-picks on the game above the panel; then it closes the menu (open again if it was) and gives the
-aim back. It changes no rule or setting. --out DIR writes the screenshots there.
+(the VR controllers kept from the game) and reads its image, opens each tab (Main, VR, Elements,
+Controllers, Savestates: the image shows it chosen), lists the mapping settings (Map*,
+LeftHanded), starts binding N64 A in the Controllers tab and cancels it with the menu's toggle
+(MapA unchanged, the menu open), points an agent hand at the canvas and clicks the Elements tab,
+scrolls the list, toggles the menu with its stick click, and picks on the game above the panel;
+then it closes the menu (open again if it was) and gives the aim back. It changes no rule or
+setting. --out DIR writes the screenshots there.
 """
 
 import argparse
@@ -541,13 +544,70 @@ def menu_checks(client, checks, out_dir):
         expect(width == 768 and height == 540, f"image {width}x{height}")
         return f"{width}x{height}"
 
+    tabs = ("Main", "VR", "Elements", "Controllers", "Savestates")
+    tab_x = (15, 65, 105, 179, 261)  # in a 768-wide image, at y 51: the tab bar's buttons, left of their names
+
+    def chosen_tab(result):
+        width, height, channels, rows = decode_png(png_images(result)[0])
+        # the chosen tab is the brightest blue
+        blues = [rows[51][x * channels + 2] for x in tab_x]
+        return tabs[blues.index(max(blues))]
+
+    def tab_bar():
+        # the hand off every widget, so that no tab shows hovered
+        menu({"action": "point", "x": 1300, "y": 1000})
+        for name in tabs:
+            text, _ = menu({"action": "open", "tab": name})
+            expect(f"Opened on the {name} tab." in text, short(text))
+            time.sleep(0.2)
+            text, result = menu({"action": "image", "max_width": 768})
+            shown = chosen_tab(result)
+            expect(shown == name, f"tab={name} shows {shown}")
+        error, text, _ = client.call("vr_menu", {"action": "open", "tab": "Cheats"})
+        expect(error and "tab:" in text, short(text))
+        return ", ".join(tabs)
+
+    map_keys = ("MapA", "MapB", "MapZ", "MapL", "MapR", "MapStart", "MapCUp", "MapCDown", "MapCLeft", "MapCRight",
+                "MapDUp", "MapDDown", "MapDLeft", "MapDRight", "MapStick", "LeftHanded")
+
+    def setting(key):
+        error, text, _ = client.call("get_vr_setting", {"key": key})
+        match = re.search(rf"{key} = (.*?) \(default", text)
+        expect(not error and match, short(text))
+        return match.group(1)
+
+    def mapping_settings():
+        error, text, _ = client.call("list_vr_settings", {"scope": "global"})
+        expect(not error, short(text))
+        missing = [key for key in map_keys if not re.search(rf"^  {key} = ", text, re.M)]
+        expect(not missing, f"missing {missing}")
+        return f"A = {setting('MapA')}, stick = {setting('MapStick')}, left-handed {setting('LeftHanded')}"
+
+    def capture():
+        before = setting("MapA")
+        menu({"action": "open", "tab": "Controllers"})
+        menu({"action": "point", "x": 803, "y": 900})
+        menu({"action": "scroll", "steps": 30})  # to the top
+        # A's binding: the menu takes the next VR input pressed
+        text, _ = menu({"action": "click", "x": 803, "y": 499})
+        text, _ = menu()
+        expect("binds N64 A" in text, short(text, 300))
+        # the toggle cancels it, and the menu stays open
+        menu({"action": "toggle"})
+        time.sleep(0.2)
+        text, _ = menu()
+        expect(text.startswith("VR menu open") and "binds N64" not in text, short(text, 300))
+        after = setting("MapA")
+        expect(after == before, f"MapA {before} -> {after}")
+        return f"MapA {after}, kept"
+
     def click():
         text, _ = menu({"action": "point", "x": 720, "y": 540})
         expect("on the panel at (720, 540)" in text, short(text))
         presses, releases, _ = menu_hand(text)
         # the Elements tab
-        text, _ = menu({"action": "click", "x": 91, "y": 116})
-        expect("on the panel at (91, 116)" in text, short(text))
+        text, _ = menu({"action": "click", "x": 270, "y": 116})
+        expect("on the panel at (270, 116)" in text, short(text))
         after = menu_hand(text)
         expect(after[0] == presses + 1 and after[1] == releases + 1, f"presses {presses}/{releases} -> {after}")
         return f"{after[0]} press(es)"
@@ -593,9 +653,12 @@ def menu_checks(client, checks, out_dir):
 
     for name, function in (("vr_menu registered", registered),
                            ("open, the panel's image", open_image),
+                           ("the tabs", tab_bar),
+                           ("the mapping settings", mapping_settings),
+                           ("a binding started, cancelled", capture),
                            ("point and click", click),
                            ("scroll", scroll),
-                           ("left stick toggles", toggle),
+                           ("the stick click toggles", toggle),
                            ("a pick on the game", pick),
                            ("close, aim released", close)):
         checks.run(name, function)

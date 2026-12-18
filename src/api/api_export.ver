@@ -120,6 +120,7 @@ VR_GetFrame;
 VR_GetState;
 VR_Init;
 VR_MenuPulse;
+VR_MenuSetCapture;
 VR_MenuSetCallback;
 VR_MenuSetOpen;
 VR_MenuSetPick;

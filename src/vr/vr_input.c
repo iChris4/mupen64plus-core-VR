@@ -22,7 +22,8 @@
 /* The VR controllers as an N64 controller. They are read through OpenXR
  * actions when the game polls controller [VR] ControllerPort, and added to
  * what the input plugin reports for it, so a gamepad keeps working beside
- * them:
+ * them. [VR] Map* binds each N64 input to a VR input (vr_config.c); by
+ * default:
  *
  *   left stick      analog stick
  *   right stick     C buttons; the D-pad while the right grip is held
@@ -30,7 +31,12 @@
  *   left trigger    Z
  *   left grip       L
  *   right trigger   R
- *   menu (left)     Start when tapped; recentres the view when held
+ *   menu (left)     Start
+ *
+ * Start's input starts when tapped and recentres the view when held. A
+ * binding held with a modifier (RightGrip+RightStickUp) keeps the same input
+ * alone from playing its own binding meanwhile. [VR] LeftHanded mirrors the
+ * hands first: the bindings stay named for a right-handed player.
  *
  * The game's rumble pak vibrates both controllers. The action set lives as
  * long as the instance (bindings can only be suggested before the first
@@ -53,7 +59,7 @@
 #define VR_STICK_DEADZONE 0.15
 #define VR_PRESS 0.5f                   /* an analog input counts as a button above this ... */
 #define VR_RELEASE 0.35f                /* ... until it drops below this */
-#define VR_MENU_HOLD_NS 600000000LL     /* the menu button held this long recentres */
+#define VR_START_HOLD_NS 600000000LL    /* Start's input held this long recentres */
 #define VR_START_PULSE_NS 100000000LL   /* a tap of it holds Start this long */
 #define VR_UPDATE_NS 1000000LL          /* polls closer together share one reading */
 #define VR_RUMBLE_NS 250000000LL        /* each vibration, renewed while the rumble pak runs */
@@ -79,27 +85,34 @@ enum vr_action_id {
     VR_ACT_RUMBLE,
     VR_ACT_AIM,
     VR_ACT_MENU_TOGGLE,
+    VR_ACT_X,
+    VR_ACT_Y,
+    VR_ACT_RIGHT_STICK_CLICK,
     VR_ACT_COUNT
 };
 
-/* Names the runtime shows in its binding editor (SteamVR). */
+/* Names the runtime shows in its binding editor (SteamVR): the inputs, as
+ * [VR] Map* gives them their N64 roles. */
 static const struct {
     const char *name;
     const char *localized;
     XrActionType type;
 } l_actions[VR_ACT_COUNT] = {
-    { "left_stick", "Analog stick", XR_ACTION_TYPE_VECTOR2F_INPUT },
-    { "right_stick", "C buttons (D-pad with the D-pad switch)", XR_ACTION_TYPE_VECTOR2F_INPUT },
-    { "left_trigger", "Z", XR_ACTION_TYPE_FLOAT_INPUT },
-    { "right_trigger", "R", XR_ACTION_TYPE_FLOAT_INPUT },
-    { "left_grip", "L", XR_ACTION_TYPE_FLOAT_INPUT },
-    { "right_grip", "D-pad switch", XR_ACTION_TYPE_FLOAT_INPUT },
-    { "a", "A", XR_ACTION_TYPE_BOOLEAN_INPUT },
-    { "b", "B", XR_ACTION_TYPE_BOOLEAN_INPUT },
-    { "menu", "Start (hold to recenter)", XR_ACTION_TYPE_BOOLEAN_INPUT },
+    { "left_stick", "Left stick", XR_ACTION_TYPE_VECTOR2F_INPUT },
+    { "right_stick", "Right stick", XR_ACTION_TYPE_VECTOR2F_INPUT },
+    { "left_trigger", "Left trigger", XR_ACTION_TYPE_FLOAT_INPUT },
+    { "right_trigger", "Right trigger", XR_ACTION_TYPE_FLOAT_INPUT },
+    { "left_grip", "Left grip", XR_ACTION_TYPE_FLOAT_INPUT },
+    { "right_grip", "Right grip", XR_ACTION_TYPE_FLOAT_INPUT },
+    { "a", "A (right)", XR_ACTION_TYPE_BOOLEAN_INPUT },
+    { "b", "B (right)", XR_ACTION_TYPE_BOOLEAN_INPUT },
+    { "menu", "Menu (left)", XR_ACTION_TYPE_BOOLEAN_INPUT },
     { "rumble", "Rumble pak", XR_ACTION_TYPE_VIBRATION_OUTPUT },
     { "aim", "VR menu pointer", XR_ACTION_TYPE_POSE_INPUT },
     { "menu_toggle", "VR menu (open, close)", XR_ACTION_TYPE_BOOLEAN_INPUT },
+    { "x", "X (left)", XR_ACTION_TYPE_BOOLEAN_INPUT },
+    { "y", "Y (left)", XR_ACTION_TYPE_BOOLEAN_INPUT },
+    { "right_stick_click", "Right stick click", XR_ACTION_TYPE_BOOLEAN_INPUT },
 };
 
 struct vr_binding {
@@ -122,9 +135,12 @@ static const struct vr_binding l_touch[] = {
     { VR_ACT_AIM, "/user/hand/left/input/aim/pose" },
     { VR_ACT_AIM, "/user/hand/right/input/aim/pose" },
     { VR_ACT_MENU_TOGGLE, "/user/hand/left/input/thumbstick/click" },
+    { VR_ACT_X, "/user/hand/left/input/x/click" },
+    { VR_ACT_Y, "/user/hand/left/input/y/click" },
+    { VR_ACT_RIGHT_STICK_CLICK, "/user/hand/right/input/thumbstick/click" },
 };
 
-/* The Index has no menu button: the left B is Start. */
+/* The Index has no menu button: the left B is the menu, the left A is X. */
 static const struct vr_binding l_index[] = {
     { VR_ACT_LEFT_STICK, "/user/hand/left/input/thumbstick" },
     { VR_ACT_RIGHT_STICK, "/user/hand/right/input/thumbstick" },
@@ -140,6 +156,8 @@ static const struct vr_binding l_index[] = {
     { VR_ACT_AIM, "/user/hand/left/input/aim/pose" },
     { VR_ACT_AIM, "/user/hand/right/input/aim/pose" },
     { VR_ACT_MENU_TOGGLE, "/user/hand/left/input/thumbstick/click" },
+    { VR_ACT_X, "/user/hand/left/input/a/click" },
+    { VR_ACT_RIGHT_STICK_CLICK, "/user/hand/right/input/thumbstick/click" },
 };
 
 /* Any controller: select is A on the right hand, B on the left. */
@@ -165,19 +183,7 @@ static const struct {
     { "/interaction_profiles/khr/simple_controller", l_simple, VR_ARRAY_SIZE(l_simple) },
 };
 
-#define VR_MAX_BINDINGS 16
-
-/* analog inputs read as buttons, with hysteresis */
-enum {
-    VR_HELD_Z = 1 << 0,
-    VR_HELD_L = 1 << 1,
-    VR_HELD_R = 1 << 2,
-    VR_HELD_DPAD = 1 << 3,
-    VR_HELD_RIGHT = 1 << 4,
-    VR_HELD_LEFT = 1 << 5,
-    VR_HELD_UP = 1 << 6,
-    VR_HELD_DOWN = 1 << 7
-};
+#define VR_MAX_BINDINGS 24
 
 static struct {
     /* per instance */
@@ -192,11 +198,11 @@ static struct {
     struct vr_hands hands;
     int readable;               /* the last reading had the controllers */
     int64_t last_update_ns;
-    unsigned int held;          /* VR_HELD_* */
+    uint32_t held;              /* analog inputs read as pressed (1 << VR_SRC_*), with hysteresis */
     uint32_t n64;               /* the N64 controller, BUTTONS layout */
-    int menu_down;
-    int menu_hold_done;
-    int64_t menu_down_ns;
+    int start_down;             /* Start's input */
+    int start_hold_done;
+    int64_t start_down_ns;
     int64_t start_until_ns;
     int rumbling;
     int64_t rumble_ns;          /* when the vibration was last renewed */
@@ -217,8 +223,8 @@ static void vr_input_clear(void)
     l_in.last_update_ns = 0;
     l_in.held = 0;
     l_in.n64 = 0;
-    l_in.menu_down = 0;
-    l_in.menu_hold_done = 0;
+    l_in.start_down = 0;
+    l_in.start_hold_done = 0;
     l_in.start_until_ns = 0;
     l_in.rumbling = 0;
 }
@@ -396,6 +402,12 @@ static int vr_read_actions(struct vr_hands *hands)
         hands->buttons |= VR_HAND_MENU;
     if (vr_get_bool(VR_ACT_MENU_TOGGLE))
         hands->buttons |= VR_HAND_LEFT_STICK;
+    if (vr_get_bool(VR_ACT_X))
+        hands->buttons |= VR_HAND_X;
+    if (vr_get_bool(VR_ACT_Y))
+        hands->buttons |= VR_HAND_Y;
+    if (vr_get_bool(VR_ACT_RIGHT_STICK_CLICK))
+        hands->buttons |= VR_HAND_RIGHT_STICK;
     vr_locate_aims(hands);
     return 1;
 }
@@ -440,14 +452,91 @@ static void vr_haptic_stop(void)
 
 /* --------------------------------------------------------------- mapping */
 
-static int vr_press(unsigned int bit, float value)
+/* An analog input as a button: pressed above VR_PRESS, until it drops below
+ * VR_RELEASE. */
+static int vr_press(int source, float value)
 {
+    const uint32_t bit = 1u << source;
     const int pressed = value > ((l_in.held & bit) ? VR_RELEASE : VR_PRESS);
     if (pressed)
         l_in.held |= bit;
     else
         l_in.held &= ~bit;
     return pressed;
+}
+
+/* The hands as a left-handed player's: each plays the other's role. The
+ * menu button stays (only the left hand has one). */
+static void vr_mirror_hands(struct vr_hands *hands)
+{
+    static const unsigned int pairs[][2] = {
+        { VR_HAND_A, VR_HAND_X }, { VR_HAND_B, VR_HAND_Y }, { VR_HAND_LEFT_STICK, VR_HAND_RIGHT_STICK },
+    };
+    unsigned int buttons = hands->buttons & VR_HAND_MENU;
+    unsigned int i;
+    float t;
+
+    for (i = 0; i < 2; ++i) {
+        t = hands->stick[0][i]; hands->stick[0][i] = hands->stick[1][i]; hands->stick[1][i] = t;
+    }
+    t = hands->trigger[0]; hands->trigger[0] = hands->trigger[1]; hands->trigger[1] = t;
+    t = hands->grip[0]; hands->grip[0] = hands->grip[1]; hands->grip[1] = t;
+    for (i = 0; i < VR_ARRAY_SIZE(pairs); ++i) {
+        if (hands->buttons & pairs[i][0]) buttons |= pairs[i][1];
+        if (hands->buttons & pairs[i][1]) buttons |= pairs[i][0];
+    }
+    hands->buttons = buttons;
+}
+
+/* Which VR inputs are pressed (1 << VR_SRC_*); the whole sticks never are. */
+static uint32_t vr_sources(const struct vr_hands *hands)
+{
+    static const struct { int source; unsigned int button; } buttons[] = {
+        { VR_SRC_A, VR_HAND_A }, { VR_SRC_B, VR_HAND_B }, { VR_SRC_X, VR_HAND_X }, { VR_SRC_Y, VR_HAND_Y },
+        { VR_SRC_MENU, VR_HAND_MENU }, { VR_SRC_RIGHT_STICK_CLICK, VR_HAND_RIGHT_STICK },
+    };
+    uint32_t pressed = 0;
+    unsigned int i;
+    int hand;
+
+    for (i = 0; i < VR_ARRAY_SIZE(buttons); ++i) {
+        if (hands->buttons & buttons[i].button)
+            pressed |= 1u << buttons[i].source;
+    }
+    for (hand = 0; hand < 2; ++hand) {
+        const int stick = hand == 0 ? VR_SRC_LEFT_STICK_UP : VR_SRC_RIGHT_STICK_UP;
+        if (vr_press(VR_SRC_LEFT_TRIGGER + hand, hands->trigger[hand])) pressed |= 1u << (VR_SRC_LEFT_TRIGGER + hand);
+        if (vr_press(VR_SRC_LEFT_GRIP + hand, hands->grip[hand])) pressed |= 1u << (VR_SRC_LEFT_GRIP + hand);
+        /* up, down, left, right */
+        if (vr_press(stick, hands->stick[hand][1])) pressed |= 1u << stick;
+        if (vr_press(stick + 1, -hands->stick[hand][1])) pressed |= 1u << (stick + 1);
+        if (vr_press(stick + 2, -hands->stick[hand][0])) pressed |= 1u << (stick + 2);
+        if (vr_press(stick + 3, hands->stick[hand][0])) pressed |= 1u << (stick + 3);
+    }
+    return pressed;
+}
+
+/* Each N64 input's binding (1 << VR_N64_*): its input pressed, with its
+ * modifier when it has one; an input alone does not play while it plays a
+ * binding of a modifier held. */
+static uint32_t vr_bindings(uint32_t pressed)
+{
+    const struct vr_mapping *map = g_vr.cfg.map;
+    uint32_t taken = 0, down = 0;
+    int i;
+
+    for (i = 0; i < VR_N64_STICK; ++i) {
+        if (map[i].source != VR_SRC_NONE && map[i].modifier != VR_SRC_NONE && (pressed & (1u << map[i].modifier)))
+            taken |= 1u << map[i].source;
+    }
+    for (i = 0; i < VR_N64_STICK; ++i) {
+        const uint32_t source = 1u << map[i].source;
+        if (map[i].source == VR_SRC_NONE || !(pressed & source))
+            continue;
+        if (map[i].modifier != VR_SRC_NONE ? (pressed & (1u << map[i].modifier)) != 0 : !(taken & source))
+            down |= 1u << i;
+    }
+    return down;
 }
 
 /* A thumbstick as the N64 stick: a round deadzone, then RMG-Input's
@@ -484,73 +573,72 @@ static void vr_stick(float x, float y, int *out_x, int *out_y)
     *out_y = (int) ay;
 }
 
-/* The menu button: Start when tapped, recentre when held. Neither while the
+/* Start's input: Start when tapped, recentre when held. Neither while the
  * VR menu keeps the controllers from the game (its left menu button closes
- * it): a press then is never a tap. The game's view of the hands. */
-static void vr_menu_button(const struct vr_hands *hands, int64_t now)
+ * it): a press then is never a tap. */
+static void vr_start_input(int down, int64_t now)
 {
-    const int down = (hands->buttons & VR_HAND_MENU) != 0;
-
     if (vr_menu_withholds()) {
-        l_in.menu_down = down;
-        l_in.menu_hold_done = 1;
+        l_in.start_down = down;
+        l_in.start_hold_done = 1;
         l_in.start_until_ns = 0;
         return;
     }
-    if (down && !l_in.menu_down) {
-        l_in.menu_down_ns = now;
-        l_in.menu_hold_done = 0;
-    } else if (down && !l_in.menu_hold_done && now - l_in.menu_down_ns >= VR_MENU_HOLD_NS) {
-        l_in.menu_hold_done = 1;
+    if (down && !l_in.start_down) {
+        l_in.start_down_ns = now;
+        l_in.start_hold_done = 0;
+    } else if (down && !l_in.start_hold_done && now - l_in.start_down_ns >= VR_START_HOLD_NS) {
+        l_in.start_hold_done = 1;
         g_vr.recenter_requested = 1;
         vr_haptic(0.6f, 60000000LL);
-        DebugMessage(M64MSG_INFO, "VR: view recentred (menu button held)");
-    } else if (!down && l_in.menu_down && !l_in.menu_hold_done) {
+        DebugMessage(M64MSG_INFO, "VR: view recentred (Start's input held)");
+    } else if (!down && l_in.start_down && !l_in.start_hold_done) {
         l_in.start_until_ns = now + VR_START_PULSE_NS;
     }
-    l_in.menu_down = down;
+    l_in.start_down = down;
 }
 
-static void vr_map(const struct vr_hands *hands, int64_t now)
+#define VR_DOWN(input) ((down >> (input)) & 1u)
+
+/* The N64 controller: each button's binding, Start's tap, the stick's stick */
+static void vr_map(const struct vr_hands *hands, uint32_t down, int64_t now)
 {
     BUTTONS keys;
-    int dpad, right, left, up, down, x, y;
+    int x = 0, y = 0, stick;
 
     keys.Value = 0;
-    keys.A_BUTTON = (hands->buttons & VR_HAND_A) != 0;
-    keys.B_BUTTON = (hands->buttons & VR_HAND_B) != 0;
+    keys.A_BUTTON = VR_DOWN(VR_N64_A);
+    keys.B_BUTTON = VR_DOWN(VR_N64_B);
+    keys.Z_TRIG = VR_DOWN(VR_N64_Z);
+    keys.L_TRIG = VR_DOWN(VR_N64_L);
+    keys.R_TRIG = VR_DOWN(VR_N64_R);
+    keys.U_CBUTTON = VR_DOWN(VR_N64_C_UP);
+    keys.D_CBUTTON = VR_DOWN(VR_N64_C_DOWN);
+    keys.L_CBUTTON = VR_DOWN(VR_N64_C_LEFT);
+    keys.R_CBUTTON = VR_DOWN(VR_N64_C_RIGHT);
+    keys.U_DPAD = VR_DOWN(VR_N64_D_UP);
+    keys.D_DPAD = VR_DOWN(VR_N64_D_DOWN);
+    keys.L_DPAD = VR_DOWN(VR_N64_D_LEFT);
+    keys.R_DPAD = VR_DOWN(VR_N64_D_RIGHT);
     keys.START_BUTTON = now < l_in.start_until_ns;
-    keys.Z_TRIG = vr_press(VR_HELD_Z, hands->trigger[0]);
-    keys.L_TRIG = vr_press(VR_HELD_L, hands->grip[0]);
-    keys.R_TRIG = vr_press(VR_HELD_R, hands->trigger[1]);
 
-    dpad = vr_press(VR_HELD_DPAD, hands->grip[1]);
-    right = vr_press(VR_HELD_RIGHT, hands->stick[1][0]);
-    left = vr_press(VR_HELD_LEFT, -hands->stick[1][0]);
-    up = vr_press(VR_HELD_UP, hands->stick[1][1]);
-    down = vr_press(VR_HELD_DOWN, -hands->stick[1][1]);
-    if (dpad) {
-        keys.R_DPAD = right;
-        keys.L_DPAD = left;
-        keys.U_DPAD = up;
-        keys.D_DPAD = down;
-    } else {
-        keys.R_CBUTTON = right;
-        keys.L_CBUTTON = left;
-        keys.U_CBUTTON = up;
-        keys.D_CBUTTON = down;
+    stick = g_vr.cfg.map[VR_N64_STICK].source;
+    if (stick == VR_SRC_LEFT_STICK || stick == VR_SRC_RIGHT_STICK) {
+        const int hand = stick == VR_SRC_RIGHT_STICK;
+        vr_stick(hands->stick[hand][0], hands->stick[hand][1], &x, &y);
     }
-
-    vr_stick(hands->stick[0][0], hands->stick[0][1], &x, &y);
     keys.X_AXIS = x;
     keys.Y_AXIS = y;
     l_in.n64 = keys.Value;
 }
 
+#undef VR_DOWN
+
 static void vr_input_update(void)
 {
     const int64_t now = vr_host_time_ns();
     struct vr_hands game;
+    uint32_t down;
     int readable;
 
     if (l_in.last_update_ns != 0 && now - l_in.last_update_ns < VR_UPDATE_NS)
@@ -573,17 +661,20 @@ static void vr_input_update(void)
     l_in.readable = readable;
 
     /* the VR menu reads the hands as they are; the game, without what was
-     * held when the menu closed */
+     * held when the menu closed, and mirrored for a left-handed player */
     game = l_in.hands;
     vr_menu_keep_from_game(&game);
+    if (g_vr.cfg.left_handed)
+        vr_mirror_hands(&game);
+    down = vr_bindings(vr_sources(&game));
     if (readable) {
-        vr_menu_button(&game, now);
+        vr_start_input((down >> VR_N64_START) & 1u, now);
     } else {
-        /* nothing pressed, and a menu press cut short is no tap */
-        l_in.menu_down = 0;
+        /* nothing pressed, and a press of Start's input cut short is no tap */
+        l_in.start_down = 0;
         l_in.start_until_ns = 0;
     }
-    vr_map(&game, now);
+    vr_map(&game, down, now);
 
     if (l_in.rumbling && now - l_in.rumble_ns >= VR_RUMBLE_RENEW_NS) {
         vr_haptic(g_vr.cfg.controller_rumble, VR_RUMBLE_NS);
@@ -629,15 +720,20 @@ void vr_input_session_begin(void)
     }
     l_in.active = 1;
 
-    if (g_vr.cfg.controller_port == 0) {
-        DebugMessage(M64MSG_INFO, "VR: the VR controllers play no N64 controller ([VR] ControllerPort is 0); "
-                     "the left thumbstick's click opens the VR menu");
-        return;
+    {
+        const char *toggle = g_vr.cfg.left_handed ? "right" : "left";
+        char mapping[512];
+        if (g_vr.cfg.controller_port == 0) {
+            DebugMessage(M64MSG_INFO, "VR: the VR controllers play no N64 controller ([VR] ControllerPort is 0); "
+                         "the %s thumbstick's click opens the VR menu", toggle);
+            return;
+        }
+        vr_config_describe_mapping(&g_vr.cfg, mapping, sizeof(mapping));
+        DebugMessage(M64MSG_INFO, "VR: the VR controllers are N64 controller %d%s: %s; Start's input held recentres, "
+                     "the %s thumbstick's click opens the VR menu; rumble %s",
+                     g_vr.cfg.controller_port, g_vr.cfg.left_handed ? " (left-handed)" : "", mapping, toggle,
+                     g_vr.cfg.controller_rumble > 0.0f ? "on" : "off");
     }
-    DebugMessage(M64MSG_INFO, "VR: the VR controllers are N64 controller %d: left stick = stick, right stick = C buttons "
-                 "(D-pad while the right grip is held), A, B, left trigger = Z, left grip = L, right trigger = R, "
-                 "menu = Start (held: recenter), left thumbstick click = VR menu; rumble %s",
-                 g_vr.cfg.controller_port, g_vr.cfg.controller_rumble > 0.0f ? "on" : "off");
 }
 
 void vr_input_session_end(void)
